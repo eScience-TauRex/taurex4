@@ -16,3 +16,5 @@ scratch/
 .venv/
 .docs-preview/
 .github/copilot-instructions.md
+test_run/
+some_results/

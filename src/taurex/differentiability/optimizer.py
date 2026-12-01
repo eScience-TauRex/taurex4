@@ -58,6 +58,9 @@ from .model import Atmosphere
 
 Array = jax.Array
 
+_OPTIMIZER_REVISION = "2026-12 multi-mode SMC"
+"""Marker printed at the start of a fit, so a stale cluster install is visible."""
+
 _PROFILE_BATCH_BYTES = 8 * 1024 * 1024
 """Working set the batched profile evaluation is allowed to use."""
 
@@ -489,6 +492,8 @@ class LaplaceOptimizer(Optimizer):
         sampler: t.Optional[str] = "laplace",
         n_starts: t.Optional[int] = 1,
         start_scale: t.Optional[float] = 0.5,
+        smc_modes: t.Optional[int] = 1,
+        smc_mode_merge: t.Optional[float] = 0.5,
         num_warmup: t.Optional[int] = 500,
         num_chains: t.Optional[int] = 4,
         max_num_doublings: t.Optional[int] = 10,
@@ -648,6 +653,25 @@ class LaplaceOptimizer(Optimizer):
             Standard deviation, in unconstrained logit space, of the
             perturbation applied to the extra starting points. One is a
             sensible default; the base point itself is always included.
+
+        smc_modes:
+            Number of distinct posterior modes kept as components of the
+            ``smc`` proposal (default 1, the single Laplace Gaussian). When
+            ``n_starts > 1`` the fits that land in different basins are kept
+            and the proposal becomes a weighted mixture of their Student-t
+            approximations, so mass in a second mode no longer collapses the
+            importance weights to one particle. The weights are the posterior
+            density at each mode, not a hand-set mixture; a start that
+            converges to an already kept basin is dropped. A retrieval whose
+            cloud/chemistry degeneracy splits the posterior needs this to
+            avoid the long tempering ladder a single-mode proposal earns.
+
+        smc_mode_merge:
+            Euclidean distance in ``u`` below which two fitted starts are
+            considered the same mode and only the heavier one is kept. The
+            unconstrained prior spans roughly six units, so the default of one
+            half merges numerical duplicates without merging a genuine second
+            basin.
 
         num_warmup:
             Warm-up steps for the NUTS window adaptation, per chain. ``laplace``
@@ -861,6 +885,13 @@ class LaplaceOptimizer(Optimizer):
             )
         self.n_starts = max(1, int(n_starts))
         self.start_scale = float(start_scale)
+        self.smc_modes = max(1, int(smc_modes))
+        self.smc_mode_merge = max(0.0, float(smc_mode_merge))
+        if self.smc_modes > 1 and self.n_starts < 2:
+            raise ValueError(
+                "smc_modes > 1 needs n_starts > 1: the mixture is built from "
+                "the modes the extra starts find"
+            )
         self.num_warmup = int(num_warmup)
         self.num_chains = max(1, int(num_chains))
         self.max_num_doublings = int(max_num_doublings)
@@ -981,12 +1012,12 @@ class LaplaceOptimizer(Optimizer):
         the Hessian implies, ``nuts`` draws exact samples from it with the
         Laplace covariance as the initial mass matrix.
 
-        Under MPI only the root rank fits. The quasi-Newton chain is serial and
-        the gradient is already spread over every core by XLA, so extra ranks
-        cannot shorten it: they would each build their own copy of the
-        atmosphere, compile their own executables and repeat the identical
-        fit. The root broadcasts the posterior instead, which keeps the peak
-        memory of a job at one compiled model however many ranks it has.
+        Under MPI each node is one rank with all of its cores. The
+        quasi-Newton chain is serial, so ``laplace`` fits on the root and
+        broadcasts, ``smc`` shards its particles and ``nuts`` its chains over
+        the ranks (each rank still fits the same mode on its own node, in
+        parallel). That is what makes a second node halve the sampling wall
+        time instead of idling.
         """
         from taurex.mpi import broadcast
         from taurex.mpi import get_rank
@@ -1003,7 +1034,9 @@ class LaplaceOptimizer(Optimizer):
         # Which copy of the package is running. A retrieval on a cluster is
         # usually installed from a wheel or a copy of ``src``; printing the file
         # is the one line that says whether a reinstall took effect.
-        self.info("JAX optimizer loaded from %s", __file__)
+        self.info(
+            "JAX optimizer [%s] loaded from %s", _OPTIMIZER_REVISION, __file__
+        )
 
         rank = get_rank()
         size = nprocs()
@@ -1012,30 +1045,41 @@ class LaplaceOptimizer(Optimizer):
         # part of a stage can run on different MPI ranks. The mode fit stays
         # on rank 0 because the L-BFGS chain is sequential.
         mpi_smc = self.sampler == "smc" and size > 1
+        mpi_nuts = self.sampler == "nuts" and size > 1
+        if mpi_nuts and self.num_chains < size:
+            raise ValueError(
+                f"nuts needs at least one chain per MPI rank: num_chains="
+                f"{self.num_chains} over {size} ranks. Raise num_chains or "
+                "lower the node count."
+            )
         fit_on_this_rank = not (mpi_smc and rank != 0)
-        if size > 1 and rank != 0 and not mpi_smc:
+        if size > 1 and rank != 0 and not (mpi_smc or mpi_nuts):
             self._receive_fit()
             return
-        if size > 1 and not mpi_smc:
+        if size > 1 and not (mpi_smc or mpi_nuts):
             # A pipeline that allocates a whole node per rank still gets a
             # correct answer, but only this rank does the fit and the others
             # sit in the broadcast, so the job is slower than one rank with
             # the node to itself. Saying so is cheaper than a walltime limit
-            # spent wondering why 128 ranks did not help.
+            # spent wondering why many ranks did not help.
             self.warning(
-                "Fitting on 1 of %d MPI ranks: the L-BFGS chain and the SMC "
-                "particles run inside one JAX process, and XLA spreads each "
-                "step over that process's threads or device; the other ranks "
-                "wait for the broadcast. Launch the JAX optimizer with one "
-                "task and all the cores of the node (srun --ntasks=1 "
-                "--cpus-per-task=N) rather than many MPI ranks, which only "
-                "add model copies and can oversubscribe the CPUs",
+                "Fitting on 1 of %d MPI ranks: the L-BFGS chain runs inside "
+                "one JAX process, and XLA spreads each step over that "
+                "process's threads or device; the other ranks wait for the "
+                "broadcast. Launch the JAX optimizer with one task per node "
+                "and all of the node's cores per task.",
                 nprocs(),
             )
         elif mpi_smc:
             self.info(
                 "SMC: %d MPI ranks share the particle axis; the mode fit runs "
                 "on rank 0 and is broadcast",
+                size,
+            )
+        elif mpi_nuts:
+            self.info(
+                "NUTS: chains are split over %d MPI ranks, each with its "
+                "node's cores; every rank fits the same mode in parallel",
                 size,
             )
 
@@ -1352,27 +1396,23 @@ class LaplaceOptimizer(Optimizer):
             )
 
         def run_starts(starts: Array) -> t.Tuple[t.Any, ...]:
-            """Fit every starting point and keep the best posterior.
+            """Fit every starting point and return all of them.
 
             :func:`jax.lax.map` runs the starts one after another inside the
             compiled program. A :func:`jax.vmap` would batch them, but a
             batched ``while_loop`` stops only when the slowest start has
             finished and its extra iterations are not worth the risk of moving
             a converged start off its optimum, so each start gets its own loop.
+
+            Every start is returned rather than only the best one: the SMC
+            mixture proposal needs the other modes, and picking the best in
+            numpy afterwards costs nothing.
             """
             u_maps, states, gradient_norms, steps, trials = jax.lax.map(
                 run, starts
             )
             scores = jax.lax.map(objective, u_maps)
-            best = jnp.argmin(scores)
-            return (
-                u_maps[best],
-                jax.tree.map(lambda leaf: leaf[best], states),
-                gradient_norms[best],
-                steps[best],
-                trials[best],
-                scores[best],
-            )
+            return u_maps, states, gradient_norms, steps, trials, scores
 
         def run_starts_adam(starts: Array) -> t.Tuple[t.Any, ...]:
             """Fit every starting point with Adam instead of L-BFGS.
@@ -1416,14 +1456,15 @@ class LaplaceOptimizer(Optimizer):
                 )
 
             u_maps, gradient_norms, scores = jax.lax.map(one_start, starts)
-            best = jnp.argmin(scores)
             return (
-                u_maps[best],
+                u_maps,
                 None,
-                gradient_norms[best],
-                jnp.asarray(fit_iterations, dtype=jnp.int32),
-                jnp.zeros((), dtype=jnp.int32),
-                scores[best],
+                gradient_norms,
+                jnp.full(
+                    (starts.shape[0],), fit_iterations, dtype=jnp.int32
+                ),
+                jnp.zeros((starts.shape[0],), dtype=jnp.int32),
+                scores,
             )
 
         if self.n_starts > 1:
@@ -1451,6 +1492,11 @@ class LaplaceOptimizer(Optimizer):
 
         u_map: t.Optional[Array] = None
         lbfgs_state: t.Any = None
+        # Every start is kept so the SMC mixture can be built from the modes
+        # they found; only the best one is used by the other samplers.
+        start_maps: t.Optional[npt.NDArray[np.float64]] = None
+        start_scores: t.Optional[npt.NDArray[np.float64]] = None
+        modes: t.Optional[t.Dict[str, t.Any]] = None
         # infinite until the fit runs, so the proposal falls back to the
         # Laplace Hessian on any rank that did not fit
         fit_gradient_norm = float("inf")
@@ -1517,10 +1563,32 @@ class LaplaceOptimizer(Optimizer):
             # JAX dispatches asynchronously, so the result is waited on here:
             # the optimiser loop runs on the device and the wall clock only
             # measures it once something asks for the value.
-            u_map, lbfgs_state, gradient_norm, steps, trials, score = (
-                jax.block_until_ready(solve(starts))
-            )
+            (
+                u_maps_all,
+                states_all,
+                gradient_norms_all,
+                steps_all,
+                trials_all,
+                scores_all,
+            ) = jax.block_until_ready(solve(starts))
             self.fit_time = time.perf_counter() - started
+
+            # The launcher is a pure function, so choosing the best start on the
+            # host costs one gather instead of a second compiled reduction.
+            scores_np = np.asarray(scores_all)
+            best = int(np.argmin(scores_np))
+            u_map = u_maps_all[best]
+            if states_all is None:
+                lbfgs_state = None
+            else:
+                lbfgs_state = jax.tree.map(lambda leaf: leaf[best], states_all)
+            gradient_norm = gradient_norms_all[best]
+            steps = steps_all[best]
+            trials = trials_all[best]
+            score = scores_all[best]
+            if self.n_starts > 1:
+                start_maps = np.asarray(u_maps_all, dtype=float)
+                start_scores = scores_np
 
             self.iterations = int(steps)
             self.function_evaluations = int(steps + trials)
@@ -1656,6 +1724,37 @@ class LaplaceOptimizer(Optimizer):
                     covariance_u = self._adjust_for_prior_dominated(
                         full_hessian, prior_hessian, np.asarray(covariance_u)
                     )
+                # The multi-start fits that landed in different basins become
+                # the components of the SMC proposal. Building it before the
+                # pilot lets the pilot be skipped: a mixture already carries the
+                # multi-modality that a single NUTS pilot cannot describe.
+                if (
+                    self.smc_modes > 1
+                    and start_maps is not None
+                    and start_scores is not None
+                    and start_maps.shape[0] > 1
+                ):
+                    modes = self._mode_mixture_from_starts(
+                        start_maps,
+                        start_scores,
+                        nuts_objective,
+                        log_prior_u,
+                    )
+                # The pilot is a short NUTS run whose sample covariance replaces
+                # the local Hessian. It runs on the fitting rank only, so a
+                # multi-node SMC gets the same proposal as a single-node run.
+                if (
+                    modes is None
+                    and self.pilot_samples > 0
+                    and covariance_u is not None
+                    and self._is_usable_covariance(covariance_u)
+                ):
+                    pilot_covariance, pilot_info = self._pilot_covariance(
+                        nuts_objective, u_map, np.asarray(covariance_u)
+                    )
+                    if pilot_covariance is not None:
+                        covariance_u = pilot_covariance
+                        self._pilot_parameters = pilot_info
                 self._u_covariance = covariance_u
             else:
                 covariance_u = None
@@ -1670,6 +1769,7 @@ class LaplaceOptimizer(Optimizer):
                         "u_map": np.asarray(u_map),
                         "covariance_u": np.asarray(covariance_u),
                         "lbfgs_covariance": lbfgs_covariance,
+                        "modes": modes,
                         "map": self._map,
                         "log_likelihood": self._log_likelihood,
                         "log_posterior": self._log_posterior,
@@ -1684,6 +1784,7 @@ class LaplaceOptimizer(Optimizer):
                 u_map = jnp.asarray(setup["u_map"], dtype=dtype)
                 covariance_u = jnp.asarray(setup["covariance_u"], dtype=dtype)
                 lbfgs_covariance = setup["lbfgs_covariance"]
+                modes = setup["modes"]
                 self._u_covariance = covariance_u
                 self._map = setup["map"]
                 self._log_likelihood = setup["log_likelihood"]
@@ -1701,6 +1802,7 @@ class LaplaceOptimizer(Optimizer):
                 u_map,
                 covariance_u,
                 lbfgs_covariance,
+                modes,
             )
             self._median = np.array(
                 [
@@ -1814,6 +1916,135 @@ class LaplaceOptimizer(Optimizer):
         for name, value in payload.items():
             setattr(self, name, value)
 
+    def _mode_mixture_from_starts(
+        self,
+        start_maps: npt.NDArray[np.float64],
+        start_scores: npt.NDArray[np.float64],
+        nuts_objective: t.Callable[[Array], Array],
+        log_prior_fn: t.Callable[[Array], Array],
+    ) -> t.Optional[t.Dict[str, t.Any]]:
+        """Build a mixture proposal from the distinct modes of a multi-start fit.
+
+        A single Student-t around one mode is the wrong proposal for a
+        posterior split between a cloudy and a clear solution: it puts almost
+        no mass in the second basin, the importance weights collapse onto one
+        particle, and SMC falls back to a tempering ladder that costs many
+        times a nested run. The extra starts of a multi-start already found
+        the other basins, so this turns them into a Gaussian-mixture proposal
+        whose components are weighted by the posterior density at each mode.
+
+        The modes are the fitted starts, not fresh searches; the only extra
+        computation is one Hessian per start, which is ``nparams`` model
+        gradients and small next to the likelihood sweeps of a single SMC
+        stage. A start that converged to an already kept basin is merged by
+        ``smc_mode_merge``, so repeated starts do not split the proposal.
+
+        Parameters
+        ----------
+        start_maps:
+            Fitted unconstrained points, shape ``(n_starts, dimension)``
+
+        start_scores:
+            Objective at those points (negative log posterior without the
+            transform Jacobian), shape ``(n_starts,)``
+
+        nuts_objective:
+            Negative log posterior density with the transform Jacobian
+
+        log_prior_fn:
+            Log prior density in ``u``, for the prior-dominated adjustment
+
+        Returns
+        -------
+        :obj:`dict` or None
+            ``u``, ``cov`` and ``weights`` of the mixture, or ``None`` when
+            fewer than two distinct usable modes were found and the caller
+            should keep the single-mode proposal.
+        """
+        import scipy.special as scipy_special
+
+        u_maps = np.asarray(start_maps, dtype=float)
+        scores = np.asarray(start_scores, dtype=float)
+        if u_maps.ndim != 2 or u_maps.shape[0] < 2:
+            return None
+        # A start that stalled far from the optimum is not another basin even if
+        # its clipped Hessian is broad; ignore anything this many nats worse at
+        # its own point than the best start.
+        score_window = float(np.min(scores)) + 30.0
+
+        hessian_of = jax.jit(jax.hessian(nuts_objective), device=self.device)
+        posterior_of = jax.jit(nuts_objective, device=self.device)
+        prior_hessian_of = (
+            jax.jit(jax.hessian(log_prior_fn), device=self.device)
+            if self.prior_dominated_sigma
+            else None
+        )
+
+        log_masses: t.List[float] = []
+        covariances: t.List[t.Optional[npt.NDArray[np.float64]]] = []
+        for point in u_maps:
+            hessian = np.asarray(hessian_of(jnp.asarray(point)))
+            covariance, variance_scale = self._covariance_from_hessian(hessian)
+            covariance = np.asarray(covariance, dtype=float) * variance_scale
+            if self.prior_dominated_sigma and prior_hessian_of is not None:
+                covariance = self._adjust_for_prior_dominated(
+                    hessian,
+                    np.asarray(prior_hessian_of(jnp.asarray(point))),
+                    covariance,
+                )
+            covariance = 0.5 * (covariance + covariance.T)
+            if not self._is_usable_covariance(covariance):
+                covariances.append(None)
+                log_masses.append(float("-inf"))
+                continue
+            # The component weight is the posterior height at the mode. The
+            # Gaussian volume is deliberately left out: a start that has not
+            # converged can have a broad clipped covariance whose volume would
+            # dominate the genuine modes. Any positive weights keep the
+            # importance estimate exact; the heights only make it efficient.
+            covariances.append(covariance)
+            log_masses.append(-float(posterior_of(jnp.asarray(point))))
+
+        masses = np.asarray(log_masses, dtype=float)
+        order = np.argsort(-masses)
+        chosen: t.List[int] = []
+        for index in order:
+            if covariances[index] is None or scores[index] > score_window:
+                continue
+            if all(
+                np.linalg.norm(u_maps[index] - u_maps[kept])
+                > self.smc_mode_merge
+                for kept in chosen
+            ):
+                chosen.append(int(index))
+            if len(chosen) >= self.smc_modes:
+                break
+
+        if len(chosen) < 2:
+            self.info(
+                "SMC: the %d starts found only one distinct mode; keeping the "
+                "single-mode proposal",
+                u_maps.shape[0],
+            )
+            return None
+
+        log_weights = masses[chosen]
+        log_weights = log_weights - scipy_special.logsumexp(log_weights)
+        weights = np.exp(log_weights)
+        self.info(
+            "SMC: %d-start search found %d distinct modes for the mixture; "
+            "normalised weights %s",
+            u_maps.shape[0],
+            len(chosen),
+            np.array2string(weights, precision=3),
+        )
+        return {
+            "u": u_maps[chosen],
+            "cov": np.asarray([covariances[index] for index in chosen]),
+            "weights": weights,
+            "log_mass": log_weights,
+        }
+
     def _run_smc(
         self,
         log_prior_fn: t.Callable[[Array], Array],
@@ -1822,6 +2053,7 @@ class LaplaceOptimizer(Optimizer):
         u_map: Array,
         covariance_u: Array,
         lbfgs_covariance: t.Optional[npt.NDArray[np.float64]] = None,
+        modes: t.Optional[t.Dict[str, t.Any]] = None,
     ) -> t.Tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
         """Draw posterior samples and the evidence with tempered SMC.
 
@@ -1869,6 +2101,13 @@ class LaplaceOptimizer(Optimizer):
         covariance_u:
             Covariance of the unconstrained posterior, the proposal's scale
             and the HMC metric
+
+        modes:
+            Optional mixture built from the distinct modes of a multi-start
+            fit (``u``, ``cov`` and ``weights``). When present, the proposal
+            is a weighted mixture of their Student-t approximations instead of
+            the single Gaussian at ``u_map``; ``covariance_u`` still sets the
+            HMC metric.
 
         Returns
         -------
@@ -1931,6 +2170,11 @@ class LaplaceOptimizer(Optimizer):
         else:
             batch = self.smc_batch_size
         batch = min(batch, chunk)
+        # ``lax.map(batch_size=batch)`` chunks the particle axis, so the batch
+        # has to divide it; with two ranks the shard is half the particles and a
+        # batch of 32 divides it, but an odd shard (three ranks) would not.
+        while batch > 1 and chunk % batch:
+            batch -= 1
         # ``batch_size=0`` asks blackjax for a single vmap over the local
         # chunk, which is the fastest option whenever the memory estimate
         # allows it. A small shard is the case where it does not: the vmap
@@ -2079,27 +2323,10 @@ class LaplaceOptimizer(Optimizer):
                 )
                 covariance_np = candidate
                 usable_covariance = True
-        if self.pilot_samples > 0 and not mpi:
-            if usable_covariance:
-                pilot_covariance, pilot_info = self._pilot_covariance(
-                    lambda u: -(log_prior_fn(u) + log_likelihood_fn(u)),
-                    u_map,
-                    covariance_np,
-                )
-                if pilot_covariance is not None:
-                    covariance_np = pilot_covariance
-                    self._u_covariance = covariance_np
-                    self._pilot_parameters = pilot_info
-            else:
-                self.info(
-                    "SMC: pilot skipped because the Laplace covariance is "
-                    "not usable"
-                )
-        elif self.pilot_samples > 0:
-            self.info(
-                "SMC: pilot skipped in the sharded layout; SMC_MPI=0 runs it "
-                "on one process"
-            )
+        if modes is not None and len(modes.get("weights", ())) > 1:
+            # The mixture carries its own covariance for every component, so a
+            # bad best-mode covariance no longer blocks the proposal.
+            usable_covariance = True
 
         # The proposal is only as good as this covariance: too narrow and the
         # importance weights collapse to one particle (ESS 1), too broad and
@@ -2114,10 +2341,7 @@ class LaplaceOptimizer(Optimizer):
                 float(spectrum[-1] / max(spectrum[0], np.finfo(float).tiny)),
             )
 
-        if usable_covariance:
-            factor = np.linalg.cholesky(covariance_np)
-            log_det = float(np.sum(np.log(np.diag(factor))))
-        else:
+        if not usable_covariance:
             self.warning(
                 "SMC: the Laplace covariance is not positive definite "
                 "(smallest eigenvalue %s), so no proposal can be built from "
@@ -2125,8 +2349,6 @@ class LaplaceOptimizer(Optimizer):
                 smallest,
             )
             covariance_np = prior_variance * np.eye(dimension)
-            factor = np.linalg.cholesky(covariance_np)
-            log_det = float(np.sum(np.log(np.diag(factor))))
         u_map_np = np.asarray(u_map, dtype=float)
 
         def prior_positions_of(draw_key: Array) -> npt.NDArray[np.float64]:
@@ -2165,6 +2387,7 @@ class LaplaceOptimizer(Optimizer):
         beta0 = 0.0
         polish = False
         proposal_ess = float(particles_count)
+        proposal_scale = 1.0
         k_hat = float("nan")
         log_weights = np.zeros(particles_count, dtype=float)
         log_evidence = 0.0
@@ -2190,48 +2413,175 @@ class LaplaceOptimizer(Optimizer):
                 )
             )
             t_whitened = normal * np.sqrt(_SMC_PROPOSAL_DOF / chi)[:, None]
-            t_positions = u_map_np[None, :] + t_whitened @ factor.T
             prior_positions = prior_positions_of(prior_key)
-            from_prior = np.asarray(
-                jax.random.uniform(mix_key, (particles_count,), dtype=dtype)
-            ) < _SMC_PRIOR_MIX
-            positions = np.where(
-                from_prior[:, None], prior_positions, t_positions
-            )
 
-            whitened = np.linalg.solve(
-                factor, (positions - u_map_np[None, :]).T
-            ).T
-            quadratic = np.sum(whitened**2, axis=1)
-            log_t = (
+            # The components are the prior and one Student-t per distinct mode.
+            # Without a multi-start mixture there is a single mode at ``u_map``,
+            # which is the one-Gaussian proposal earlier revisions built; with
+            # one, the same code weights the modes by their Laplace mass. One
+            # uniform draw fixes each particle's component, so widening the
+            # covariance in the ESS search moves only the scale, not the mode.
+            if modes is not None:
+                mode_u = np.asarray(modes["u"], dtype=float)
+                mode_cov = np.asarray(modes["cov"], dtype=float)
+                mode_weights = np.asarray(modes["weights"], dtype=float)
+                mode_weights = mode_weights / mode_weights.sum()
+            else:
+                mode_u = u_map_np[None, :]
+                mode_cov = covariance_np[None, :, :]
+                mode_weights = np.ones(1, dtype=float)
+            mode_count = mode_u.shape[0]
+            mode_factors = np.linalg.cholesky(mode_cov)
+            mode_log_det = np.sum(
+                np.log(np.diagonal(mode_factors, axis1=1, axis2=2)), axis=1
+            )
+            log_prior_weight = np.log(_SMC_PRIOR_MIX)
+            log_mode_share = np.log1p(-_SMC_PRIOR_MIX) + np.log(mode_weights)
+            component_draw = np.asarray(
+                jax.random.uniform(mix_key, (particles_count,), dtype=dtype)
+            )
+            cumulative = np.cumsum(
+                np.concatenate(
+                    [[_SMC_PRIOR_MIX], (1.0 - _SMC_PRIOR_MIX) * mode_weights]
+                )
+            )
+            component = np.searchsorted(cumulative, component_draw)
+            from_prior = component == 0
+            chosen = np.clip(component - 1, 0, mode_count - 1)
+            target_count = self.smc_target_ess * particles_count
+            polish_count = self.smc_polish_ess * particles_count
+            if mode_count > 1:
+                self.info(
+                    "SMC: mixture proposal over %d modes (weights %s); the "
+                    "prior share stays %.2f",
+                    mode_count,
+                    np.array2string(mode_weights, precision=3),
+                    _SMC_PRIOR_MIX,
+                )
+
+            _t_normaliser = (
                 scipy_special.gammaln(0.5 * (_SMC_PROPOSAL_DOF + dimension))
                 - scipy_special.gammaln(0.5 * _SMC_PROPOSAL_DOF)
                 - 0.5 * dimension * np.log(_SMC_PROPOSAL_DOF * np.pi)
-                - 0.5 * (_SMC_PROPOSAL_DOF + dimension)
-                * np.log1p(quadratic / _SMC_PROPOSAL_DOF)
-                - log_det
-            )
-            log_prior = prior_of(positions)
-            log_proposal = np.logaddexp(
-                np.log(_SMC_PRIOR_MIX) + log_prior,
-                np.log1p(-_SMC_PRIOR_MIX) + log_t,
-            )
-            log_like = likelihood_of(positions)
-            log_like = _sanitise_log_likelihood(
-                log_like,
-                positions,
-                transform_of,
-                "the proposal start",
-                self.warning,
             )
 
-            # β = 1 is the posterior itself. If the proposal already carries
-            # it, the weighted particles are exact posterior draws and no
-            # tempering or gradient is needed.
-            log_full = log_prior + log_like - log_proposal
-            proposal_ess = log_ess(log_full)
-            k_hat = _pareto_khat(log_full)
-            target_count = self.smc_target_ess * particles_count
+            def proposal_at(scale: float) -> t.Tuple:
+                """Evaluate the mixture proposal with the t scale multiplied.
+
+                ``scale`` inflates every mode's covariance, which is what
+                rescues a proposal whose Gaussian is narrower than a curved
+                posterior: the heavy tails of the t then cover the region the
+                local Hessian missed. One evaluation costs one likelihood
+                sweep, against the dozens of tempering stages a rejected
+                proposal would otherwise need.
+                """
+                offsets = np.einsum(
+                    "ni,nij->nj", t_whitened * scale, mode_factors[chosen]
+                )
+                t_positions = mode_u[chosen] + offsets
+                positions_s = np.where(
+                    from_prior[:, None], prior_positions, t_positions
+                )
+                log_t = np.empty((positions_s.shape[0], mode_count))
+                for index in range(mode_count):
+                    whitened = (
+                        np.linalg.solve(
+                            mode_factors[index],
+                            (positions_s - mode_u[index]).T,
+                        ).T
+                        / scale
+                    )
+                    quadratic = np.sum(whitened**2, axis=1)
+                    log_t[:, index] = (
+                        _t_normaliser
+                        - 0.5
+                        * (_SMC_PROPOSAL_DOF + dimension)
+                        * np.log1p(quadratic / _SMC_PROPOSAL_DOF)
+                        - mode_log_det[index]
+                        - dimension * np.log(scale)
+                    )
+                log_prior_s = prior_of(positions_s)
+                log_proposal_s = scipy_special.logsumexp(
+                    np.concatenate(
+                        [
+                            (log_prior_weight + log_prior_s)[:, None],
+                            log_mode_share[None, :] + log_t,
+                        ],
+                        axis=1,
+                    ),
+                    axis=1,
+                )
+                log_like_s = _sanitise_log_likelihood(
+                    likelihood_of(positions_s),
+                    positions_s,
+                    transform_of,
+                    f"the proposal start at scale {scale:g}",
+                    self.warning,
+                )
+                log_full_s = log_prior_s + log_like_s - log_proposal_s
+                return (
+                    positions_s,
+                    log_prior_s,
+                    log_proposal_s,
+                    log_like_s,
+                    log_full_s,
+                    log_ess(log_full_s),
+                    _pareto_khat(log_full_s),
+                )
+
+            # A proposal narrower than the posterior collapses the weights onto
+            # one particle and hands the run a ladder of tempering stages. A few
+            # likelihood sweeps spent widening it are the cheapest way back to
+            # the one-stage shortcut, so the scale is chosen by ESS rather than
+            # guessed.
+            best: t.Optional[t.Tuple] = None
+            for scale in (1.0, 2.0, 4.0, 8.0, 16.0):
+                candidate = proposal_at(scale)
+                if best is None or candidate[5] > best[5]:
+                    best, proposal_scale = candidate, scale
+                if candidate[5] >= target_count:
+                    break
+            (
+                positions,
+                log_prior,
+                log_proposal,
+                log_like,
+                log_full,
+                proposal_ess,
+                k_hat,
+            ) = best
+            if mode_count > 1:
+                # The HMC metric has to be shared by every mode, so it is the
+                # mass-weighted average covariance rather than the local
+                # Hessian of the best one. The mixture itself is the proposal
+                # and the weights are still exact.
+                metric = np.einsum("k,kij->ij", mode_weights, mode_cov)
+                covariance_np = 0.5 * (metric + metric.T)
+                if not self._is_usable_covariance(covariance_np):
+                    self.warning(
+                        "SMC: the mass-weighted metric is not positive "
+                        "definite; keeping the best mode's covariance as the "
+                        "HMC metric"
+                    )
+                    covariance_np = mode_cov[0]
+            if proposal_scale != 1.0:
+                self.info(
+                    "SMC: widened the proposal covariance by %.0f to reach "
+                    "ESS %.0f/%d at beta=1",
+                    proposal_scale,
+                    proposal_ess,
+                    particles_count,
+                )
+            if proposal_ess < polish_count:
+                self.warning(
+                    "SMC: the proposal was rejected at every covariance scale "
+                    "(best ESS %.0f/%d), so the posterior is outside the "
+                    "Gaussian's basin - it is multimodal or far more curved "
+                    "than the Hessian. The run tempers from the prior and will "
+                    "be slow; a nested sampler is the case for this posterior",
+                    proposal_ess,
+                    particles_count,
+                )
             self.info(
                 "SMC: mixture proposal ESS %.0f/%d at beta=1 (%.0f needed to "
                 "skip the gradient stages), weight tail index k-hat %.2f",
@@ -2253,6 +2603,7 @@ class LaplaceOptimizer(Optimizer):
                     "start": "laplace",
                     "beta0": 1.0,
                     "proposal_ess": proposal_ess,
+                    "proposal_scale": proposal_scale,
                     "k_hat": k_hat,
                     "stages": 0,
                     "gradient_evaluations": 0,
@@ -2288,7 +2639,7 @@ class LaplaceOptimizer(Optimizer):
                     k_hat,
                     _SMC_MAX_KHAT,
                 )
-            polish = proposal_ess >= self.smc_polish_ess * particles_count
+            polish = proposal_ess >= polish_count
             if polish:
                 # The weights are not good enough to use as they are, but they
                 # are good enough that resampling them and moving the particles
@@ -2674,6 +3025,7 @@ class LaplaceOptimizer(Optimizer):
             "start": start,
             "beta0": beta0,
             "proposal_ess": proposal_ess,
+            "proposal_scale": proposal_scale,
             "k_hat": k_hat,
             "stages": stage,
             "gradient_evaluations": gradient_evaluations,
@@ -2912,14 +3264,25 @@ class LaplaceOptimizer(Optimizer):
                 return state.position, jnp.mean(infos.acceptance_rate)
 
             keys = jax.random.split(key, local_positions.shape[0])
-            if local_positions.shape[0] <= _SMC_MAX_VMAP_PARTICLES:
-                # one trajectory at a time: the memory of a single model
-                # evaluation rather than one per particle
-                return jax.lax.map(
-                    lambda pair: one(pair[0], pair[1]),
-                    (local_positions, keys),
-                )
-            return jax.vmap(one)(local_positions, keys)
+            # The shard is a whole node's share of the particles, so it is
+            # evaluated in bounded batches: a full ``vmap`` over a few hundred
+            # particles would keep one model working set per particle live and
+            # exhaust the node. On a one- or two-particle shard this is the same
+            # sequential map as before.
+            local_batch = max(
+                1,
+                min(
+                    self.smc_batch_size or local_positions.shape[0],
+                    local_positions.shape[0],
+                ),
+            )
+            while local_batch > 1 and local_positions.shape[0] % local_batch:
+                local_batch -= 1
+            return jax.lax.map(
+                lambda pair: one(pair[0], pair[1]),
+                (local_positions, keys),
+                batch_size=local_batch,
+            )
 
         local_transition = jax.jit(local_transition, device=self.device)
 
@@ -3353,6 +3716,13 @@ class LaplaceOptimizer(Optimizer):
         """
         import blackjax
 
+        from taurex.mpi import allgather
+        from taurex.mpi import get_rank
+        from taurex.mpi import nprocs
+
+        ranks = nprocs()
+        rank = get_rank()
+
         dimension = u_map.shape[0]
         covariance_u = covariance * variance_scale
         eigenvalues = np.linalg.eigvalsh(np.asarray(covariance_u, dtype=float))
@@ -3418,16 +3788,31 @@ class LaplaceOptimizer(Optimizer):
         )
 
         steps_per_chain = max(1, self.num_samples // self.num_chains)
+        # Split the chains over the MPI ranks. Each rank is a JAX process on its
+        # own node, so this is what turns a second node into half the wall time
+        # rather than an idle copy of the same chain. The chain keys are a slice
+        # of the same split, so the pooled draws are those a single rank would
+        # have made.
+        counts = [
+            self.num_chains // ranks + (1 if r < self.num_chains % ranks else 0)
+            for r in range(ranks)
+        ]
+        chains_here = counts[rank]
+        chain_offset = sum(counts[:rank])
         self.info(
-            "NUTS: %d chains x %d steps, step size %.3g after %d warm-up steps, "
-            "at most %d leapfrog steps per draw",
+            "NUTS: %d chains x %d steps over %d rank(s) (%d here), step size "
+            "%.3g after %d warm-up steps, at most %d leapfrog steps per draw",
             self.num_chains,
             steps_per_chain,
+            ranks,
+            chains_here,
             self._nuts_parameters["step_size"],
             self.num_warmup,
             2**self.max_num_doublings,
         )
-        chain_keys = jax.random.split(sample_key, self.num_chains)
+        chain_keys = jax.random.split(sample_key, self.num_chains)[
+            chain_offset : chain_offset + chains_here
+        ]
         step_keys = jax.vmap(lambda k: jax.random.split(k, steps_per_chain))(chain_keys)
 
         def run_block(
@@ -3460,7 +3845,7 @@ class LaplaceOptimizer(Optimizer):
         # below are the only thing that differs between them.
         states = jax.tree_util.tree_map(
             lambda leaf: jnp.broadcast_to(
-                jnp.asarray(leaf), (self.num_chains,) + jnp.shape(leaf)
+                jnp.asarray(leaf), (chains_here,) + jnp.shape(leaf)
             ),
             state,
         )
@@ -3503,7 +3888,7 @@ class LaplaceOptimizer(Optimizer):
                     probe,
                     min(steps_per_chain, int(_NUTS_PROGRESS_INTERVAL / per_step)),
                 )
-            per_draw = leapfrogs / (done * self.num_chains)
+            per_draw = leapfrogs / max(done * chains_here, 1)
             if not warned and per_draw >= 0.95 * 2**self.max_num_doublings:
                 # Nothing here is a tuning detail: the trajectories are being
                 # cut off before they turn, which both biases the draws and
@@ -3531,15 +3916,19 @@ class LaplaceOptimizer(Optimizer):
             )
         positions_v = jnp.concatenate(blocks, axis=1).reshape(-1, dimension)
         self.info(
-            "NUTS: finished %d draws in %.0f s, %.0f gradient evaluations per "
-            "draw",
-            done * self.num_chains,
+            "NUTS: finished %d draws on this rank in %.0f s, %.0f gradient "
+            "evaluations per draw",
+            done * chains_here,
             time.perf_counter() - started,
-            leapfrogs / max(done * self.num_chains, 1),
+            leapfrogs / max(done * chains_here, 1),
         )
         positions = u_map[None, :] + positions_v @ factor.T
         theta = transform_of(positions)
-        return np.asarray(theta[:, : self._n_physical]).copy()
+        local = np.asarray(theta[:, : self._n_physical]).copy()
+        pieces = allgather(local)
+        if len(pieces) > 1:
+            return np.concatenate(pieces, axis=0)
+        return pieces[0]
 
     def generate_profiles(
         self,

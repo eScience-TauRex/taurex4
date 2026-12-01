@@ -698,6 +698,58 @@ def test_smc_recovers_a_one_parameter_posterior(taurex_model, observation):
     assert optimizer.log_evidence_error >= 0.0
 
 
+def test_smc_mode_mixture_keeps_two_basins():
+    """A multi-start mixture keeps two separated basins and merges duplicates."""
+    optimizer = LaplaceOptimizer(
+        sampler="smc",
+        n_starts=3,
+        smc_modes=2,
+        smc_mode_merge=0.5,
+        prior_dominated_sigma=None,
+    )
+    optimizer._n_physical = 2
+
+    def nuts_objective(u):
+        # Negative log of a two-component Gaussian mixture centred at x = +-2.
+        left = jnp.exp(-0.5 * ((u[0] + 2.0) ** 2 + u[1] ** 2))
+        right = jnp.exp(-0.5 * ((u[0] - 2.0) ** 2 + u[1] ** 2))
+        return -jnp.log(left + right)
+
+    starts = np.array([[-2.0, 0.0], [2.0, 0.0], [2.01, 0.0]])
+    scores = np.array(
+        [float(nuts_objective(jnp.asarray(point))) for point in starts]
+    )
+    modes = optimizer._mode_mixture_from_starts(
+        starts,
+        scores,
+        nuts_objective,
+        lambda u: 0.5 * jnp.sum(u**2),
+    )
+
+    assert modes is not None
+    assert modes["u"].shape == (2, 2)
+    assert modes["cov"].shape == (2, 2, 2)
+    assert float(modes["weights"].sum()) == pytest.approx(1.0)
+    # The near-duplicate third start is merged, leaving the two basins.
+    assert np.allclose(np.sort(modes["u"][:, 0]), [-2.0, 2.0], atol=1e-6)
+
+    # Two starts in the same basin are one mode, so the caller keeps its
+    # single-Gaussian proposal instead of a degenerate mixture.
+    single = optimizer._mode_mixture_from_starts(
+        starts[1:],
+        scores[1:],
+        nuts_objective,
+        lambda u: 0.5 * jnp.sum(u**2),
+    )
+    assert single is None
+
+
+def test_smc_modes_need_a_multi_start():
+    """A mixture cannot be built without the extra starts that find the modes."""
+    with pytest.raises(ValueError, match="n_starts"):
+        LaplaceOptimizer(sampler="smc", n_starts=1, smc_modes=2)
+
+
 def test_prior_density_in_unconstrained_space_is_normalised():
     """The density the SMC starts from integrates to one for every prior."""
     from taurex.core.priors import Gaussian
@@ -718,6 +770,52 @@ def test_prior_density_in_unconstrained_space_is_normalised():
         )
         integral = np.trapezoid(np.exp(np.asarray(log_density)), np.asarray(u))
         assert integral == pytest.approx(1.0, abs=1e-5)
+
+
+def test_smc_multi_mode_integration(taurex_model, observation):
+    """A multi-mode SMC run builds and uses the mixture proposal.
+
+    The synthetic model has one basin, so the distinct-mode search is replaced
+    by a hand-built two-component mixture to exercise the weighted mixture
+    proposal (component draw, per-mode density and metric) end to end.
+    """
+    optimizer = LaplaceOptimizer(
+        num_samples=48,
+        max_iterations=40,
+        sampler="smc",
+        n_starts=2,
+        smc_modes=2,
+        start_scale=0.5,
+        num_particles=48,
+        num_mcmc_steps=1,
+        smc_max_delta=0.5,
+        max_num_doublings=3,
+        seed=13,
+    )
+    optimizer.set_model(taurex_model)
+    optimizer.set_observed(observation)
+    optimizer.enable_fit("planet_radius")
+
+    def fake_mixture(start_maps, start_scores, nuts_objective, log_prior_fn):
+        points = np.asarray(start_maps, dtype=float)
+        centre = points[0]
+        covariance = np.diag(np.full(points.shape[1], 0.02))
+        return {
+            "u": np.stack([centre - 0.05, centre + 0.05]),
+            "cov": np.stack([covariance, covariance]),
+            "weights": np.array([0.5, 0.5]),
+        }
+
+    optimizer._mode_mixture_from_starts = fake_mixture
+    make_data(optimizer, taurex_model, observation, np.array([1.07]), noise=1e-4)
+    optimizer.compute_fit()
+
+    samples = optimizer.get_samples(0)
+    weights = optimizer.get_weights(0)
+    assert samples.shape == (optimizer.num_particles, 1)
+    assert np.all(np.isfinite(samples))
+    assert float(weights.sum()) == pytest.approx(1.0)
+    assert np.isfinite(optimizer.log_evidence)
 
 
 def test_smc_evidence_is_the_likelihood_of_a_flat_target(taurex_model, observation):
