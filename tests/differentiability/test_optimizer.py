@@ -1230,3 +1230,43 @@ def test_smc_pilot_blends_the_covariance(taurex_model, observation):
     assert np.all(np.isfinite(optimizer.get_samples(0)))
     assert abs(float(optimizer._median[0]) - truth[0]) < 0.02
 
+
+def test_particle_metric_survives_a_collapsed_stage():
+    """A stage that puts all of its weight on one particle is not a point.
+
+    The weighted covariance of a collapsed population is zero, and adopting it
+    shrinks the HMC step size to nothing for every later stage. The metric
+    blends half the mass back to uniform, so the spread the moved particles
+    still have survives the collapse.
+    """
+    generator = np.random.default_rng(0)
+    positions = generator.normal(0.0, 2.0, size=(200, 3))
+    previous = np.eye(3)
+    collapsed = np.zeros(200)
+    collapsed[0] = 1.0
+
+    metric = LaplaceOptimizer._particle_metric(positions, collapsed, previous)
+    eigenvalues = np.linalg.eigvalsh(metric)
+    assert np.all(eigenvalues > 0.0)
+    # Uniform draws have variance ~4 per axis; the blend keeps a sizeable part.
+    assert float(np.trace(metric)) > 1.0
+
+
+def test_particle_metric_without_weights_is_the_unweighted_covariance():
+    """``weights=None`` is what a prior start uses for its metric."""
+    generator = np.random.default_rng(1)
+    positions = generator.normal(0.0, 3.0, size=(300, 2))
+    metric = LaplaceOptimizer._particle_metric(positions, None, np.eye(2))
+    expected = np.atleast_2d(
+        np.cov(positions, rowvar=False)
+    ) + 1e-6 * np.eye(2)
+    assert np.allclose(metric, expected, rtol=1e-8, atol=1e-10)
+
+
+def test_particle_metric_keeps_the_previous_metric_for_a_near_point():
+    """A degree-of-freedom collapse must not shrink the metric."""
+    previous = np.eye(3)
+    tight = np.zeros((50, 3)) + np.arange(50)[:, None] * 1e-9
+    metric = LaplaceOptimizer._particle_metric(tight, None, previous)
+    assert np.allclose(metric, previous)
+

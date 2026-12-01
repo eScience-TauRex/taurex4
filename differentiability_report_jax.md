@@ -132,7 +132,18 @@ has the same forward value and a continuous, piecewise-linear dependence on the
 boundary. If the quasi-Newton line search still stalls at a kink, the fit is
 polished with one Adam run from the same point and the better objective is
 kept; Adam needs no line search and reaches a usable proposal mode even where
-the gradient jumps.
+the gradient jumps. The Adam point is only kept when it does not leave a worse
+gradient, and the mode objective gives a finite penalty to a non-evaluable
+model point and clips the gradient, so a single ``nan`` cannot throw the
+optimiser across the prior.
+
+The tempering schedule uses ``0 * -inf = 0`` for the likelihood exponent. A
+particle the model cannot evaluate has ``log L = -inf``; replacing that with a
+large finite number before the ESS calculation overflows in the doubled log
+weights and made the solver choose an increment that collapsed a whole stage to
+a handful of particles. With the correct convention the ESS target is met and
+the ladder either reaches ``beta = 1`` with a healthy population or stops at
+``smc_max_steps`` and says so.
 
 The run logs the revision marker and the file the optimiser was imported from,
 the covariance spectrum, the NUTS leapfrogs per draw and the SMC stages, so a
@@ -164,14 +175,28 @@ One 6-core CPU, 80 layers, 4395 native points, 488 bins: forward 3.7 ms against
 fit; `JAX_COMPILATION_CACHE_DIR` persists it), retrieval 13-16 s, peak RSS
 0.81 GB against 3.45 GB, native spectrum within `2.8e-16` relative of numpy.
 Under MPI the mode fit runs on the root rank and is broadcast, because the
-quasi-Newton chain is sequential. A JAX sampler therefore runs one task per
-node with XLA spreading each compiled program over that node's cores, and the
-sampler itself shards over the nodes: SMC splits the particle axis, NUTS splits
-the chains (``num_chains`` must be at least the node count) and laplace only
-fits and broadcasts. Two nodes therefore halve an SMC ladder or a NUTS run;
-``submit.sh`` raises ``smc`` and ``nuts`` to two nodes unless
-``JAX_MIN_NODES=1`` is exported, while ``laplace`` keeps the nodes it is given. ``poetry.lock`` has no `jax`, `optax` or `blackjax`: run `poetry lock`
-first.
+quasi-Newton chain is sequential. The cluster runs that motivated this measured
+where the time actually goes: on a run whose node averaged `load1` of 10-19, a
+single JAX process used less than a sixth of the 128 cores, and the node sat
+idle. A single process does not parallelise a single model past a few threads,
+so the sampler is now laid out as several MPI ranks per node: SMC splits the
+particle axis, NUTS splits the chains (``num_chains`` must be at least the rank
+count) and laplace only fits and broadcasts. SMC therefore runs several MPI
+ranks per node (`JAX_MPI_RANKS`, default 4, each with a slice of the node's cores
+and a shard of the particles); the particle batch is kept small (`smc_batch_size`
+default 8) because one particle needs roughly 2 GB while it is evaluated, and the
+node has to fit every rank's batch. Two nodes halve an SMC ladder or a NUTS run;
+``submit.sh`` raises ``smc`` and ``nuts`` to two nodes unless `JAX_MIN_NODES=1` is
+exported, while ``laplace`` keeps the nodes it is given. ``poetry.lock`` has no
+`jax`, `optax` or `blackjax`: run `poetry lock` first.
+
+The compiled programs are shared through `JAX_COMPILATION_CACHE_DIR`, but a CPU
+executable does not always serialise, and then a rank-0 warm-up followed by a
+barrier costs two compiles instead of one. The warm-up is therefore opt-in
+(`JAX_SMC_WARM_CACHE=1`) and the ranks compile in parallel by default.
+`submit.sh` also checks that the optimizer imports from this checkout and stops
+before submitting when it does not, because a stale non-editable install silently
+runs old code; reinstall with `python -m pip install -e . --no-deps`.
 
 ## Which sampler
 
@@ -182,13 +207,15 @@ inverse Hessian their width is right for a correlated, well conditioned fit.
 
 `nuts` is the reference posterior *within one basin*: exact, equally weighted,
 and with the Laplace whitening it costs tens of gradients per draw. A chain that
-starts at one mode cannot cross to another one, so read it next to `smc` when
-the posterior is multimodal. Its wall clock is
-`num_samples * leapfrogs_per_draw`, so the two knobs that matter are the metric
-(a dense mass matrix in a 300-step warm-up corrects what the Laplace whitening
-missed; check the logged leapfrogs, and if they sit at the
-`max_num_doublings` ceiling the metric is still wrong) and `num_samples` (800
-draws is ample for an 11-parameter corner plot).
+starts at one mode cannot cross to another one, so it is the wrong tool when the
+posterior is split between a cloudy and a clear solution: it will report one
+branch as if it were the whole posterior. Its warm-up is a single sequential
+chain and is what dominates its wall clock, so it is kept short (100 steps) and
+without the pilot or a dense mass matrix: the Laplace whitening already sets the
+geometry, and the pilot doubled the sequential NUTS work before the real warm-up
+started. The knobs that matter are `num_warmup`, `num_samples` and
+`max_num_doublings` (6; if the logged leapfrogs sit at the `2**doublings`
+ceiling the metric is still wrong and the draws are truncated).
 
 `smc` is the reference posterior when it is not a Gaussian, and the only
 sampler that returns `log Z`. A stage costs
@@ -199,7 +226,15 @@ cost is `stages * particles` and its posterior resolution is the particle count.
 it from the modes (`smc_start = laplace`, `smc_fit = lbfgs`) and let the
 multi-start feed `smc_modes`: a mixture that covers the second basin skips the
 ladder entirely, while a prior ladder pays many more stages for the same
-posterior.
+posterior. The mixture weights are the posterior heights, floored at a fraction
+of an equal share, so a basin the fit did not fully converge on still receives
+particles; the floor changes only the proposal and SMC reweights against the
+true target. The mode search now stops at 80 steps and 4 starts: the mode only
+seeds the proposal, and 8 starts x 200 steps was 35 minutes of the last run for
+a proposal that was still rejected. On a prior start the HMC metric is the
+spread of the prior draws rather than the Laplace at the mode, and every stage
+updates it from the moved particles, blended with the uniform weights so a
+collapsed stage cannot freeze it to a point.
 
 These three are the whole set: `laplace`, `nuts` and `smc`. The `importance`
 sampler that earlier revisions exposed is the zero-gradient branch of `smc`
@@ -208,12 +243,9 @@ gradient was much cheaper than a NUTS trajectory; both are gone rather than
 left as weaker duplicates.
 
 `submit.sh` encodes that: `./submit.sh 2 128 50 jax smc` runs 1024 particles
-from an 8-start mixture of up to 4 modes with an 8-leapfrog HMC kernel, and
-`... jax nuts` runs 800 draws over 16 chains with a 300-step warm-up and a
-dense mass matrix. Both run
-one task per node (two nodes by default) and share the compiled programs
-through `JAX_COMPILATION_CACHE_DIR`, so the second run of a configuration skips
-the minutes of compilation.
+from a 4-start mixture of up to 4 modes with a 4-leapfrog HMC kernel over 4
+ranks per node, and `... jax nuts` runs 800 draws over 16 chains with a 100-step
+warm-up without a dense mass matrix or a pilot, on one task per node.
 
 Two parameterisation aids sit under the samplers. `mode = auto` picks a log
 prior when a parameter's bounds are both positive and span more than two
@@ -223,5 +255,9 @@ pilot (`pilot_warmup`, `pilot_samples`) can replace the local Laplace
 covariance with a blend of the pilot and Laplace metrics before a NUTS run, or
 before a single-mode SMC run; a multi-mode SMC mixture already carries the
 structure the pilot would recover, so it skips the extra NUTS compile.
-`optimizer.pilot_parameters` reports the blend weight and the trace ratio.
+`optimizer.pilot_parameters` reports the blend weight and the trace ratio. It is
+off by default (`pilot_samples = 0`): on the cluster it ran 100 warm-up steps
+plus 200 draws before the real NUTS warm-up, doubling the sequential work that
+had already stopped the run from finishing, and the warm-up adapts the same
+geometry anyway.
 The pilot is a warm-cache or quality choice: it adds a NUTS compile.

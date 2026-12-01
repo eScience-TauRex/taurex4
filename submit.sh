@@ -6,6 +6,7 @@
 #
 #   nodes             nodes to allocate
 #   ranks-per-node    cores per jax task, or MPI ranks per node for multinest
+#                     (for smc it is the node's total cores, split by JAX_MPI_RANKS)
 #   resolution-k      cross-section resolution in k: 1, 15, 50, 100
 #   branch            jax (taurex4, .venv_jax, default) | original (taurex3, .venv)
 #   solver            multinest [default] | laplace | nuts | smc
@@ -18,38 +19,51 @@
 # fits on rank 0 and broadcasts. multinest runs taurex3 under mpirun.
 #
 # A sharded jax sampler (nuts, smc) is raised to JAX_MIN_NODES (default 2)
-# when fewer nodes are requested, because the second node halves an smc ladder
-# or a nuts run. laplace does not shard, so it keeps the nodes it is given.
-# Export JAX_MIN_NODES=1 to disable the raise.
+# when fewer nodes are requested. laplace does not shard, so it keeps the nodes
+# it is given. Export JAX_MIN_NODES=1 to disable the raise.
 #
 # The hyperparameters below are set for one final posterior on the 11-parameter
-# WFC3 fit: a multi-start mode fit that also finds the second (cloud/chemistry)
-# basin for the smc mixture, 800 NUTS draws, and 1024 SMC particles started
-# from the modes so the proposal does the work. Compiled programs are cached in
-# $JAX_CACHE_DIR, so only the first run pays the minutes of compilation.
+# WFC3 fit. The measured bottleneck of the first smc/nuts runs was that a single
+# JAX process uses only about 15-20 of a node's 128 cores (mean load1 ~19), so
+# the node sat idle. smc therefore runs several MPI ranks per node, each with a
+# slice of the particle axis and of the cores; the batch is kept small because
+# one particle needs roughly 2 GB while it is being evaluated.
 #
 # Environment overrides:
 #   JAX_MIN_NODES=2         minimum nodes for a jax sampler
 #   JAX_NUM_SAMPLES=800     nuts draws
 #   JAX_NUM_CHAINS=16       nuts chains; must be at least the MPI node count
-#   JAX_NUM_WARMUP=300      nuts warm-up steps, per chain
-#   JAX_MAX_NUM_DOUBLINGS=8 nuts trajectory cap, at most 2**8 leapfrogs
-#   JAX_DENSE_MASS=1        nuts: adapt a dense mass matrix in the warm-up
+#   JAX_NUM_WARMUP=100      nuts warm-up steps, per chain (the Laplace
+#                           whitening already sets the geometry, so a short one
+#                           is enough)
+#   JAX_MAX_NUM_DOUBLINGS=6 nuts trajectory cap, at most 2**6 leapfrogs
+#   JAX_DENSE_MASS=0        nuts: adapt a dense mass matrix (redundant after the
+#                           Laplace whitening and slow to adapt)
 #   JAX_SMC_FIT=lbfgs       smc mode search: lbfgs or adam
+#   JAX_SMC_FIT_ITERATIONS=80  smc mode-search steps; the mode only seeds the
+#                           proposal, so a loose fit is enough
+#   JAX_MPI_RANKS=4         smc: MPI ranks per node, splitting the node's cores;
+#                           1 keeps the one-task-per-node layout
 #   JAX_NUM_PARTICLES=1024  smc particles; also its posterior resolution
-#   JAX_SMC_HMC_STEPS=8     smc leapfrogs per particle per stage
+#   JAX_SMC_HMC_STEPS=4     smc leapfrogs per particle per stage
 #   JAX_SMC_MAX_STEPS=20    smc stage cap; a ladder that hits it is reported
-#   JAX_SMC_BATCH_SIZE=32   smc particles per vmapped batch (memory knob)
-#   JAX_N_STARTS=8          mode-search starts; smc uses them for its mixture
+#   JAX_SMC_BATCH_SIZE=8    smc particles per vmapped batch (memory knob)
+#   JAX_N_STARTS=4          mode-search starts; smc uses them for its mixture
 #   JAX_START_SCALE=1.0     spread of those starts in unconstrained space
 #   JAX_SMC_MODES=4         distinct modes kept in the smc proposal
 #   JAX_SMC_MODE_MERGE=0.5  distance below which two starts are one mode
-#   JAX_PILOT_WARMUP=100    nuts: NUTS pilot warm-up before the sampling
-#   JAX_PILOT_SAMPLES=200   nuts: pilot draws blended into the covariance
+#   JAX_PILOT_SAMPLES=0     nuts: NUTS pilot draws blended into the covariance;
+#                           0 disables the pilot (it doubles the sequential NUTS
+#                           work before the real warm-up)
+#   JAX_PILOT_WARMUP=50     nuts: pilot warm-up steps (only if the pilot runs)
 #   JAX_PILOT_BLEND=0.5     nuts: Laplace weight in that blend
 #   JAX_PRIOR_DOMINATED_SIGMA=3  sampler: data/prior error ratio above which a
 #                           flat direction is whitened with the prior scale
 #   JAX_CACHE_DIR=$PWD/.jax_cache   exported as JAX_COMPILATION_CACHE_DIR
+#   JAX_SMC_WARM_CACHE=0    1 lets rank 0 warm the compile cache before the
+#                           others; off by default because a CPU executable
+#                           often fails to serialise, which then costs two
+#                           compiles instead of one
 #   LIGHT=1 EXCLUSIVE=1 PARTITION=rome TIME=04:00:00 SCRIPT_DIR=/tmp/taurex_submit
 
 usage() {
@@ -89,8 +103,8 @@ if [ "$SOLVER" = jax ] && [ "$BRANCH" != jax ]; then
 fi
 
 # One task per node is what lets each node's XLA use all of its cores, and a
-# second node halves an smc ladder or a nuts run. Those two therefore take two
-# nodes unless the caller insists on one (JAX_MIN_NODES=1).
+# second node halves an smc ladder or a nuts run. Both take two nodes unless the
+# caller insists on one (JAX_MIN_NODES=1).
 if [ "$SOLVER" = jax ] && [ "$JAX_SAMPLER" != laplace ]; then
     JAX_MIN_NODES=${JAX_MIN_NODES:-2}
     if [ "$NODES" -lt "$JAX_MIN_NODES" ]; then
@@ -103,22 +117,44 @@ fi
 # ---------------- sampler budget ----------------
 JAX_NUM_SAMPLES=${JAX_NUM_SAMPLES:-800}
 JAX_NUM_CHAINS=${JAX_NUM_CHAINS:-16}
-JAX_NUM_WARMUP=${JAX_NUM_WARMUP:-300}
-JAX_MAX_NUM_DOUBLINGS=${JAX_MAX_NUM_DOUBLINGS:-8}
-JAX_DENSE_MASS=${JAX_DENSE_MASS:-1}
+JAX_NUM_WARMUP=${JAX_NUM_WARMUP:-100}
+JAX_MAX_NUM_DOUBLINGS=${JAX_MAX_NUM_DOUBLINGS:-6}
+JAX_DENSE_MASS=${JAX_DENSE_MASS:-0}
 JAX_SMC_FIT=${JAX_SMC_FIT:-lbfgs}
+JAX_SMC_FIT_ITERATIONS=${JAX_SMC_FIT_ITERATIONS:-80}
 JAX_NUM_PARTICLES=${JAX_NUM_PARTICLES:-1024}
-JAX_SMC_HMC_STEPS=${JAX_SMC_HMC_STEPS:-8}
+JAX_SMC_HMC_STEPS=${JAX_SMC_HMC_STEPS:-4}
 JAX_SMC_MAX_STEPS=${JAX_SMC_MAX_STEPS:-20}
-JAX_SMC_BATCH_SIZE=${JAX_SMC_BATCH_SIZE:-32}
-JAX_N_STARTS=${JAX_N_STARTS:-8}
+JAX_N_STARTS=${JAX_N_STARTS:-4}
 JAX_START_SCALE=${JAX_START_SCALE:-1.0}
 JAX_SMC_MODES=${JAX_SMC_MODES:-4}
 JAX_SMC_MODE_MERGE=${JAX_SMC_MODE_MERGE:-0.5}
-JAX_PILOT_WARMUP=${JAX_PILOT_WARMUP:-100}
-JAX_PILOT_SAMPLES=${JAX_PILOT_SAMPLES:-200}
+JAX_PILOT_WARMUP=${JAX_PILOT_WARMUP:-50}
+JAX_PILOT_SAMPLES=${JAX_PILOT_SAMPLES:-0}
 JAX_PILOT_BLEND=${JAX_PILOT_BLEND:-0.5}
 JAX_PRIOR_DOMINATED_SIGMA=${JAX_PRIOR_DOMINATED_SIGMA:-3}
+JAX_MPI_RANKS=${JAX_MPI_RANKS:-4}
+
+# SMC shards its particles over MPI ranks. The node logs show a single JAX
+# process uses only about 15-20 of 128 cores, so several ranks per node are what
+# turns an idle node into a busy one. NUTS keeps one task per node: its warm-up
+# is a single sequential chain, so extra ranks would only repeat it.
+SMC_MULTI_RANK=0
+if [ "$SOLVER" = jax ] && [ "$JAX_SAMPLER" = smc ] && [ "$JAX_MPI_RANKS" -gt 1 ]; then
+    if [ "$JAX_MPI_RANKS" -gt "$RANKS_PER_NODE" ] \
+        || [ $((RANKS_PER_NODE % JAX_MPI_RANKS)) -ne 0 ]; then
+        echo "JAX_MPI_RANKS must divide <ranks-per-node> (${RANKS_PER_NODE})" >&2
+        exit 2
+    fi
+    SMC_MULTI_RANK=1
+fi
+
+# One particle needs about 2 GB while it is evaluated, so the batch is the
+# memory knob. Sharding a node over several ranks keeps each rank's batch small
+# and the node's total in check; a single task can afford a larger batch.
+if [ -z "$JAX_SMC_BATCH_SIZE" ]; then
+    [ "$SMC_MULTI_RANK" = 1 ] && JAX_SMC_BATCH_SIZE=8 || JAX_SMC_BATCH_SIZE=32
+fi
 
 if [ "$SOLVER" = jax ] && [ "$JAX_SAMPLER" = nuts ] \
     && [ "$JAX_NUM_CHAINS" -lt "$NODES" ]; then
@@ -167,7 +203,7 @@ smc_hmc_steps = ${JAX_SMC_HMC_STEPS}
 smc_start = laplace
 smc_metric = hessian
 smc_fit = ${JAX_SMC_FIT}
-smc_max_iterations = ${JAX_FIT_ITERATIONS}
+smc_max_iterations = ${JAX_SMC_FIT_ITERATIONS}
 n_starts = ${JAX_N_STARTS}
 start_scale = ${JAX_START_SCALE}
 smc_modes = ${JAX_SMC_MODES}
@@ -190,12 +226,40 @@ fi
 if [ "$SOLVER" = jax ]; then
     [ -x "$VENV/bin/python" ] || { echo "$VENV/bin/python not found" >&2; exit 2; }
     MODS=taurex.differentiability
-    [ "$JAX_SAMPLER" = smc ] && MODS="$MODS blackjax.smc.tempered" || MODS="$MODS blackjax"
-    [ "$NODES" -gt 1 ] && MODS="$MODS mpi4py"
+    if [ "$JAX_SAMPLER" = smc ]; then
+        MODS="$MODS blackjax.smc.tempered"
+    else
+        MODS="$MODS blackjax"
+    fi
+    if [ "$NODES" -gt 1 ] || [ "$SMC_MULTI_RANK" = 1 ]; then
+        MODS="$MODS mpi4py"
+    fi
     for m in $MODS; do
         "$VENV/bin/python" -c "import $m" >/dev/null \
             || { echo "$VENV cannot import $m: install the jax deps" >&2; exit 2; }
     done
+    # A stale, non-editable install in site-packages silently runs old code: a
+    # job then spends hours in a sampler that was already fixed in this tree.
+    # The plugin prints its own path, but only after the model has been built,
+    # so check it here and stop before the job is submitted.
+    REPO_DIR=$(cd "$(dirname "$0")" && pwd)
+    OPTIMIZER_PATH=$(
+        "$VENV/bin/python" -c \
+            "import taurex.differentiability.optimizer as m; print(m.__file__)" \
+            2>/dev/null
+    )
+    case "$OPTIMIZER_PATH" in
+        "$REPO_DIR"/src/*) ;;
+        *)
+            echo "warning: taurex imports the optimizer from" >&2
+            echo "  $OPTIMIZER_PATH" >&2
+            echo "not from $REPO_DIR/src, so this job would run that copy." >&2
+            echo "Reinstall it editable with:" >&2
+            echo "  $VENV/bin/python -m pip install -e . --no-deps" >&2
+            [ "${JAX_ACCEPT_INSTALL:-0}" = 1 ] \
+                || { echo "set JAX_ACCEPT_INSTALL=1 to run anyway" >&2; exit 2; }
+            ;;
+    esac
 fi
 
 # ---------------- launch layout ----------------
@@ -223,11 +287,26 @@ mkdir -p "$SCRIPT_DIR"
 LIGHT_FLAG=
 [ "$LIGHT" = 1 ] && LIGHT_FLAG=--light
 
-if [ "$SOLVER" = jax ]; then
-    # One task per node, all of the node's cores in that task. With more than
-    # one node the tasks are MPI ranks: SMC shards its particles and NUTS its
-    # chains over them, so <nodes> buys real wall time. A rank is never split
-    # across nodes, which keeps each JAX process on one node's threads.
+if [ "$SMC_MULTI_RANK" = 1 ]; then
+    # Several MPI ranks per node, each with a slice of the cores. SMC shards the
+    # particle axis over them, so the node's cores are used by independent JAX
+    # processes rather than one process whose single-model parallelism saturates
+    # after a few threads.
+    RANKS_TOTAL=$((NODES * JAX_MPI_RANKS))
+    CORES=$((RANKS_PER_NODE / JAX_MPI_RANKS))
+    LAYOUT_TAG="${NODES}n${JAX_MPI_RANKS}r${CORES}c"
+    LAYOUT_DESC="${NODES} node(s) x ${JAX_MPI_RANKS} ranks/node, ${CORES} cores/rank"
+    SBATCH_LAYOUT="#SBATCH --output=%x_%j.out
+#SBATCH --error=%x_%j.out
+#SBATCH --open-mode=append
+#SBATCH --nodes=${NODES}
+#SBATCH --ntasks-per-node=${JAX_MPI_RANKS}
+#SBATCH --cpus-per-task=${CORES}
+#SBATCH --mem=0
+#SBATCH --exclusive"
+elif [ "$SOLVER" = jax ]; then
+    # One task per node, all of the node's cores in that task. NUTS shards its
+    # chains over the nodes; laplace only fits and broadcasts.
     CORES=$RANKS_PER_NODE
     LAYOUT_TAG="${NODES}n${CORES}c"
     LAYOUT_DESC="${NODES} node(s), 1 task/node, ${CORES} cores/task"
@@ -257,7 +336,11 @@ MULTI="multi_${TAG}"
 LABEL="mem_${TAG}"
 JOB_NAME="taurex-${RES_K}k-${LAYOUT_TAG}-${SOLVER_TAG}"
 
-if [ "$SOLVER" = jax ]; then
+if [ "$SMC_MULTI_RANK" = 1 ]; then
+    # srun gives each rank its own cpuset, the slice XLA sizes its pool from.
+    LAUNCH="    srun --exclusive -N ${NODES} -n ${RANKS_TOTAL} --cpus-per-task=${CORES} --cpu-bind=cores \\
+        taurex -i ${PARFILE} --retrieval -o ${OUTPUT} ${LIGHT_FLAG}"
+elif [ "$SOLVER" = jax ]; then
     # --cpu-bind=none keeps Slurm from pinning the single task to one core, which
     # would leave XLA a pool of one
     if [ "$NODES" -eq 1 ]; then

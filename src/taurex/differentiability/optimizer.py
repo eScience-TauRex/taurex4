@@ -34,6 +34,7 @@ of magnitude between its parameters fails those conditions easily; optax keeps
 the best step it found and carries on.
 """
 
+import os
 import time
 import typing as t
 
@@ -58,8 +59,26 @@ from .model import Atmosphere
 
 Array = jax.Array
 
-_OPTIMIZER_REVISION = "2026-12 multi-mode SMC"
+_OPTIMIZER_REVISION = "2026-12 sharded SMC, reusable metric"
 """Marker printed at the start of a fit, so a stale cluster install is visible."""
+
+_NON_FINITE_OBJECTIVE = 1e10
+"""Finite penalty used where the model cannot be evaluated.
+
+A ``nan`` in the chi-squared makes the L-BFGS line search take a ``nan`` step
+and the next parameters explode; a large finite value is rejected by the line
+search instead. The penalty is far above any real retrieval objective, so it
+never competes with a valid point.
+"""
+
+_GRADIENT_CLIP = 1e4
+"""Largest component of a mode-search gradient.
+
+The unconstrained objective is well scaled (gradients of order one to a
+hundred); a much larger value means the transform or the model has hit a
+non-finite region. Clipping it keeps a single bad evaluation from throwing the
+optimiser across the prior.
+"""
 
 _PROFILE_BATCH_BYTES = 8 * 1024 * 1024
 """Working set the batched profile evaluation is allowed to use."""
@@ -106,6 +125,15 @@ finite, at the price of a small loss of efficiency where the local Gaussian was
 already right.
 """
 
+_SMC_MODE_WEIGHT_FLOOR = 0.25
+"""Smallest mixture weight of a distinct mode, as a fraction of an equal share.
+
+A multi-start fit scores a mode it did not converge on below the basin's true
+height, which can starve a genuine second basin of particles. The floor only
+changes the proposal, and SMC reweights against the true target, so coverage of
+every basin is worth a little importance-sampling variance.
+"""
+
 _SMC_TARGET_ACCEPT = 0.8
 """HMC acceptance rate the step size of the SMC inner kernel aims for."""
 
@@ -125,6 +153,25 @@ The fit runs in unconstrained space, where the prior is a standard normal, so
 a coordinate step of a few hundredths crosses the prior in the sixty steps an
 SMC fit is allowed.
 """
+
+
+def _tempered_log_weights(
+    beta: float, log_like: npt.NDArray[np.float64]
+) -> npt.NDArray[np.float64]:
+    """``beta * log L`` with the ``0 * -inf = 0`` convention.
+
+    A particle whose model cannot be evaluated has ``log L = -inf``. At
+    ``beta = 0`` its tempered likelihood is exactly one, not ``0 * -inf`` (which
+    is ``nan``); at ``beta > 0`` it must stay ``-inf`` so it gets zero weight.
+    ``np.nan_to_num`` is the wrong tool here: it replaces ``-inf`` with
+    ``-1.8e308``, which overflows again when the ESS doubles the log weights and
+    is what made the ESS solver pick an increment that collapsed the stage.
+    """
+    scaled = np.asarray(log_like, dtype=float)
+    if beta == 0.0:
+        return np.zeros_like(scaled)
+    scaled = beta * scaled
+    return np.where(np.isnan(scaled), -np.inf, scaled)
 
 
 def _as_bool(value: t.Any) -> bool:
@@ -1095,8 +1142,6 @@ class LaplaceOptimizer(Optimizer):
                 size,
             )
 
-        import os
-
         # What XLA is actually working with. On a cluster this is the first
         # thing to check when a run ignores the cores it was given: os.cpu_count
         # is the node's CPU count, not necessarily the cgroup limit, and
@@ -1210,8 +1255,12 @@ class LaplaceOptimizer(Optimizer):
                 log_prior = log_prior - 0.5 * (size / self.jitter_scale) ** 2
                 error = jnp.sqrt(error**2 + size**2)
             physical = theta[..., : self._n_physical]
-            return (
-                -atmosphere.log_likelihood(physical, data=data, error=error) - log_prior
+            value = (
+                -atmosphere.log_likelihood(physical, data=data, error=error)
+                - log_prior
+            )
+            return jnp.where(
+                jnp.isfinite(value), value, _NON_FINITE_OBJECTIVE
             )
 
         data = atmosphere.observation
@@ -1251,9 +1300,16 @@ class LaplaceOptimizer(Optimizer):
         # Jacobian's curvature rather than the posterior's and the proposal is a
         # spike. The Laplace baseline keeps the chi-squared optimum it has always
         # reported; it is the cheap point estimate, not the sampler seed.
-        mode_objective = (
+        mode_objective_raw = (
             nuts_objective if self.sampler in ("nuts", "smc") else objective
         )
+
+        def mode_objective(u: Array) -> Array:
+            """Mode objective with every non-finite value given a finite penalty."""
+            value = mode_objective_raw(u)
+            return jnp.where(
+                jnp.isfinite(value), value, _NON_FINITE_OBJECTIVE
+            )
 
         def log_likelihood_u(u: Array) -> Array:
             """Log likelihood at an unconstrained vector.
@@ -1371,6 +1427,12 @@ class LaplaceOptimizer(Optimizer):
             def body(carry):
                 u_current, state, gradient_norm, steps, trials = carry
                 value, gradient = value_and_grad(u_current, state=state)
+                # A non-finite model evaluation can produce an enormous
+                # gradient; clipping it keeps the line search from stepping
+                # across the whole prior.
+                gradient = jnp.clip(
+                    gradient, -_GRADIENT_CLIP, _GRADIENT_CLIP
+                )
                 updates, new_state = solver.update(
                     gradient,
                     state,
@@ -1462,15 +1524,22 @@ class LaplaceOptimizer(Optimizer):
             def one_start(u0: Array) -> t.Tuple[Array, Array, Array]:
                 def body(_: t.Any, carry: t.Any) -> t.Any:
                     point, state = carry
-                    updates, state = solver.update(
-                        jax.grad(mode_objective)(point), state, point
+                    gradient = jnp.clip(
+                        jax.grad(mode_objective)(point),
+                        -_GRADIENT_CLIP,
+                        _GRADIENT_CLIP,
                     )
+                    updates, state = solver.update(gradient, state, point)
                     return optax.apply_updates(point, updates), state
 
                 point, _ = jax.lax.fori_loop(
                     0, fit_iterations, body, (u0, solver.init(u0))
                 )
-                gradient = jax.grad(mode_objective)(point)
+                gradient = jnp.clip(
+                    jax.grad(mode_objective)(point),
+                    -_GRADIENT_CLIP,
+                    _GRADIENT_CLIP,
+                )
                 return (
                     point,
                     jnp.linalg.norm(gradient, ord=jnp.inf),
@@ -1601,13 +1670,15 @@ class LaplaceOptimizer(Optimizer):
             # A quasi-Newton fit on the cloud boundary can stall at a kink of
             # the piecewise-linear layer window: the line search keeps returning
             # the same point and the gradient stays large. Adam needs no line
-            # search, so it is run once from the L-BFGS result and the better of
-            # the two is kept. The fallback is gated on a gradient that is far
-            # above a converged one, so a normal fit never pays for it.
-            use_adam: t.Optional[npt.NDArray[np.bool_]] = None
-            stalled_norm = float(np.max(np.asarray(gradient_norms_all)))
+            # search, so it is run once from each stalled L-BFGS point and the
+            # better of the two is kept. Only the stalled starts pay for it.
+            gradient_norms_np = np.asarray(gradient_norms_all)
+            use_adam = np.zeros(gradient_norms_np.shape, dtype=bool)
             fallback_threshold = max(1e-3, 100.0 * fit_tolerance)
-            if self.smc_fit == "lbfgs" and stalled_norm > fallback_threshold:
+            stalled_mask = gradient_norms_np > fallback_threshold
+            stalled_norm = float(np.max(gradient_norms_np))
+            if self.smc_fit == "lbfgs" and stalled_mask.any():
+                stalled_idx = np.flatnonzero(stalled_mask)
                 adam_started = time.perf_counter()
                 adam_solve = jax.jit(run_starts_adam, device=self.device)
                 (
@@ -1617,23 +1688,36 @@ class LaplaceOptimizer(Optimizer):
                     adam_steps,
                     adam_trials,
                     adam_scores,
-                ) = jax.block_until_ready(adam_solve(u_maps_all))
-                self.fit_time += time.perf_counter() - adam_started
-                use_adam = np.asarray(adam_scores) < np.asarray(scores_all)
-                mask = jnp.asarray(use_adam)
-                u_maps_all = jnp.where(mask[:, None], adam_maps, u_maps_all)
-                gradient_norms_all = jnp.where(
-                    mask, adam_gradient_norms, gradient_norms_all
+                ) = jax.block_until_ready(
+                    adam_solve(u_maps_all[jnp.asarray(stalled_idx)])
                 )
-                steps_all = jnp.where(mask, adam_steps, steps_all)
-                trials_all = jnp.where(mask, adam_trials, trials_all)
-                scores_all = jnp.where(mask, adam_scores, scores_all)
+                self.fit_time += time.perf_counter() - adam_started
+                # Take the Adam point only when it both lowers the objective and
+                # does not leave a worse gradient. An Adam point that merely
+                # wanders to a lower value with a larger gradient has no usable
+                # curvature for the proposal.
+                take = (np.asarray(adam_scores) < np.asarray(scores_all)[stalled_idx]) & (
+                    np.asarray(adam_gradient_norms)
+                    <= np.maximum(gradient_norms_np[stalled_idx], 1.0)
+                )
+                accepted = stalled_idx[take]
+                if accepted.size:
+                    picked = jnp.asarray(take)
+                    places = jnp.asarray(accepted)
+                    u_maps_all = u_maps_all.at[places].set(adam_maps[picked])
+                    gradient_norms_all = gradient_norms_all.at[places].set(
+                        adam_gradient_norms[picked]
+                    )
+                    steps_all = steps_all.at[places].set(adam_steps[picked])
+                    trials_all = trials_all.at[places].set(adam_trials[picked])
+                    scores_all = scores_all.at[places].set(adam_scores[picked])
+                    use_adam[accepted] = True
                 self.info(
                     "Mode fit: L-BFGS stalled at gradient %.2e; Adam polish "
-                    "improved %d of %d starts",
+                    "improved %d of %d stalled starts",
                     stalled_norm,
-                    int(np.count_nonzero(use_adam)),
-                    use_adam.size,
+                    int(accepted.size),
+                    int(stalled_idx.size),
                 )
 
             # The launcher is a pure function, so choosing the best start on the
@@ -1641,9 +1725,7 @@ class LaplaceOptimizer(Optimizer):
             scores_np = np.asarray(scores_all)
             best = int(np.argmin(scores_np))
             u_map = u_maps_all[best]
-            if states_all is None or (
-                use_adam is not None and bool(use_adam[best])
-            ):
+            if states_all is None or bool(use_adam[best]):
                 # The L-BFGS history belongs to the L-BFGS point; an Adam point
                 # has no curvature state of its own, so the Hessian is used.
                 lbfgs_state = None
@@ -2098,6 +2180,15 @@ class LaplaceOptimizer(Optimizer):
         log_weights = masses[chosen]
         log_weights = log_weights - scipy_special.logsumexp(log_weights)
         weights = np.exp(log_weights)
+        # A start that has not fully converged reports a lower posterior height
+        # than the basin it sits in, so a genuine second basin can end up with
+        # one particle in a thousand. These are proposal weights, not the answer
+        # (SMC reweights against the true target), so each distinct mode is
+        # floored at a fraction of an equal share. That keeps the proposal
+        # covering every basin the search found without hiding it behind a
+        # height that the fit could not reach.
+        weights = np.maximum(weights, _SMC_MODE_WEIGHT_FLOOR / len(weights))
+        weights = weights / weights.sum()
         self.info(
             "SMC: %d-start search found %d distinct modes for the mixture; "
             "normalised weights %s",
@@ -2273,11 +2364,16 @@ class LaplaceOptimizer(Optimizer):
 
             # The first call to the likelihood map is a collective, so every
             # rank would compile it at the same instant. Compiling one copy of
-            # the model graph is minutes, and 128 simultaneous copies is what
-            # stalled a run for an hour on the cluster. With a persistent cache
-            # rank 0 fills it and the ranks wait for it, so the collective below
-            # is a cache read for all but one of them.
-            if jax.config.jax_compilation_cache_dir:
+            # the model graph is minutes. The ranks can either compile in
+            # parallel (they each get their node's cores) or serialise behind
+            # rank 0 and rely on the persistent cache. The cache does not
+            # always serialise a CPU executable, in which case serialising is
+            # pure loss: rank 0 compiles alone and every other rank compiles
+            # anyway afterwards. It is therefore opt-in through
+            # ``JAX_SMC_WARM_CACHE``, not automatic.
+            if jax.config.jax_compilation_cache_dir and os.environ.get(
+                "JAX_SMC_WARM_CACHE"
+            ):
                 if rank == 0:
                     warm_started = time.perf_counter()
                     jax.block_until_ready(
@@ -2345,14 +2441,11 @@ class LaplaceOptimizer(Optimizer):
                 )
             )
 
-        def likelihood_of(
-            positions: npt.NDArray[np.float64],
-        ) -> npt.NDArray[np.float64]:
-            """Log likelihood of a batch of unconstrained vectors."""
-            return np.asarray(
-                jax.block_until_ready(batched_likelihood(jnp.asarray(positions)))
-            )
-
+        # ``likelihood_of`` is defined above, inside the ``mpi`` branch: on a
+        # sharded run it evaluates only this rank's slice and allgathers. It
+        # must not be redefined here, or every rank would evaluate the whole
+        # particle set during the proposal sweep and the sharding would be dead
+        # weight.
         def prior_of(positions: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
             """Log prior density of a batch, Jacobian included."""
             return np.asarray(
@@ -2754,7 +2847,7 @@ class LaplaceOptimizer(Optimizer):
                     [
                         log_ess(
                             log_prior
-                            + np.nan_to_num(beta * log_like)
+                            + _tempered_log_weights(beta, log_like)
                             - log_proposal
                         )
                         for beta in grid
@@ -2767,7 +2860,7 @@ class LaplaceOptimizer(Optimizer):
                     start = "laplace"
                     log_weights = (
                         log_prior
-                        + np.nan_to_num(beta0 * log_like)
+                        + _tempered_log_weights(beta0, log_like)
                         - log_proposal
                     )
                     log_evidence = float(
@@ -2802,13 +2895,16 @@ class LaplaceOptimizer(Optimizer):
             grid = np.linspace(0.0, 1.0, 21)[:-1]
             with np.errstate(invalid="ignore", over="ignore"):
                 ess_grid = np.array(
-                    [log_ess(np.nan_to_num(beta * log_like)) for beta in grid]
+                    [
+                        log_ess(_tempered_log_weights(beta, log_like))
+                        for beta in grid
+                    ]
                 )
             usable = max(2.0, 0.25 * self.smc_target_ess * particles_count)
             qualifying = grid[ess_grid >= usable]
             beta0 = float(qualifying.max()) if qualifying.size else 0.0
             with np.errstate(invalid="ignore", over="ignore"):
-                log_weights = np.nan_to_num(beta0 * log_like)
+                log_weights = _tempered_log_weights(beta0, log_like)
             log_evidence = float(
                 scipy_special.logsumexp(log_weights) - np.log(particles_count)
             )
@@ -2906,6 +3002,12 @@ class LaplaceOptimizer(Optimizer):
         # fraction of the particles that must stay effective, not a count.
         target_ess = self.smc_target_ess
         metric_np = np.asarray(covariance_np, dtype=float)
+        if start == "prior":
+            # At beta0 the particles are prior draws, so the target they are
+            # moved on is the prior, not the Laplace at the mode. Their own
+            # spread is the metric that matches it; the stage updates refine it
+            # as the likelihood narrows the target.
+            metric_np = self._particle_metric(positions, None, metric_np)
 
         def one_stage(
             stage_key: Array,
@@ -3289,11 +3391,13 @@ class LaplaceOptimizer(Optimizer):
             target_log = np.log(target * particles_count)
 
             def objective(delta: float) -> float:
-                # ``nan_to_num`` is what blackjax does in the same place: a
-                # particle of zero density makes ``delta * log L`` nan at
-                # ``delta = 0``, where 0 times -inf conventionally contributes
-                # nothing.
-                return log_ess(np.nan_to_num(delta * log_likelihood)) - target_log
+                # ``_tempered_log_weights`` gives ``0 * -inf = 0`` at
+                # ``delta = 0`` and keeps ``-inf`` above it, so a particle of
+                # zero density does not poison the ESS.
+                return (
+                    log_ess(_tempered_log_weights(delta, log_likelihood))
+                    - target_log
+                )
 
             if objective(max_delta) >= 0.0:
                 return max_delta
@@ -3310,6 +3414,12 @@ class LaplaceOptimizer(Optimizer):
 
         raw_hmc = hmc_kernel.build_kernel()
         metric_np = np.asarray(covariance_np, dtype=float)
+        if start == "prior":
+            # The particles are prior draws, so the prior is the target at
+            # beta0 and its spread is the matching metric. Starting from the
+            # Laplace here is what left the first stage with a step size that
+            # could not move the population.
+            metric_np = self._particle_metric(positions, None, metric_np)
 
         def local_transition(
             key: Array,
@@ -3367,14 +3477,15 @@ class LaplaceOptimizer(Optimizer):
         local_transition = jax.jit(local_transition, device=self.device)
 
         # Every rank compiles the same likelihood map and HMC kernel. With a
-        # persistent cache one compile serves the whole job, but only if the
-        # ranks wait for it: started together they each compile the same
-        # programs, which is minutes of duplicated work and the peak memory of a
-        # many-rank job. Without a cache there is nothing to share, so the wait
-        # is skipped rather than serialising the compiles. The warm-up stays
-        # local, because the collective ``likelihood_of`` needs every rank.
+        # persistent cache one compile can serve the whole job, but only when
+        # the ranks serialise behind rank 0 and the cache actually accepts the
+        # executable. A CPU executable often fails to serialise, and then the
+        # wait is pure loss: rank 0 compiles alone and every other rank
+        # compiles again afterwards. Parallel compiles are therefore the
+        # default and the serialised warm-up is opt-in through
+        # ``JAX_SMC_WARM_CACHE``.
         cache_dir = jax.config.jax_compilation_cache_dir
-        if cache_dir:
+        if cache_dir and os.environ.get("JAX_SMC_WARM_CACHE"):
             if rank == 0:
                 compile_started = time.perf_counter()
                 jax.block_until_ready(
@@ -3484,7 +3595,7 @@ class LaplaceOptimizer(Optimizer):
             delta = choose_delta(log_like, self.smc_target_ess, remaining)
             if self.smc_min_delta > 0.0:
                 delta = max(delta, min(self.smc_min_delta, remaining))
-            log_increment = delta * log_like
+            log_increment = _tempered_log_weights(delta, log_like)
             log_z += float(
                 scipy_special.logsumexp(log_increment)
                 - np.log(particles_count)
@@ -3494,11 +3605,12 @@ class LaplaceOptimizer(Optimizer):
             )
             ess_value = 1.0 / float(np.sum(weights**2))
             # The metric follows the population, which is global here: no
-            # communication, and no Hessian. A collapsed stage has no usable
-            # spread, so it keeps the previous metric instead of shrinking to
-            # a point and freezing the next HMC move.
-            if ess_value >= 0.1 * particles_count:
-                metric_np = self._particle_metric(positions, weights, metric_np)
+            # communication, and no Hessian. It is updated even when the stage
+            # collapsed, because a collapsed stage is exactly where a frozen
+            # metric would keep the next HMC move from recovering the spread;
+            # the weighted covariance is blended with the uniform one and a
+            # near-point spread is rejected inside ``_particle_metric``.
+            metric_np = self._particle_metric(positions, weights, metric_np)
             log_z_variance += (
                 max(particles_count / max(ess_value, 1.0) - 1.0, 0.0)
                 / particles_count
@@ -3844,13 +3956,19 @@ class LaplaceOptimizer(Optimizer):
         # short adaptation only has to fine tune the step size rather than
         # discover a wildly anisotropic geometry. This is where the Laplace
         # covariance pays off a second time.
+        warmup_doublings = min(self.max_num_doublings, 6)
         warmup = blackjax.window_adaptation(
             blackjax.nuts,
             logdensity_v,
             is_mass_matrix_diagonal=not self.dense_mass_matrix,
-            max_num_doublings=self.max_num_doublings,
+            max_num_doublings=warmup_doublings,
         )
-        self.info("NUTS: adapting the step size over %d warm-up steps", self.num_warmup)
+        self.info(
+            "NUTS: adapting the step size over %d warm-up steps, at most %d "
+            "leapfrog doublings in the warm-up",
+            self.num_warmup,
+            warmup_doublings,
+        )
         (state, parameters), _ = warmup.run(
             warmup_key,
             jnp.zeros(dimension, dtype=covariance_u.dtype),
@@ -4216,7 +4334,9 @@ class LaplaceOptimizer(Optimizer):
             Particles in unconstrained space, one row each
 
         weights:
-            Normalised weights of those particles
+            Normalised weights of those particles, or ``None`` for the
+            unweighted spread (used at a prior start, where the particles
+            describe the target before any likelihood has been applied)
 
         previous:
             Metric to keep when the population has no spread
@@ -4227,12 +4347,34 @@ class LaplaceOptimizer(Optimizer):
             Positive definite inverse mass matrix
         """
         population = np.asarray(positions, dtype=float)
+        count = population.shape[0]
+        if count < 2:
+            return previous
+        average = None
+        if weights is not None:
+            weight = np.asarray(weights, dtype=float)
+            total = float(np.sum(weight))
+            if not np.isfinite(total) or total <= 0.0:
+                return previous
+            # A collapsed stage puts almost all of the weight on a handful of
+            # particles, and the weighted covariance then shrinks to a point.
+            # Keeping half the mass uniform preserves the spread the moved
+            # particles do have, so the next stage does not inherit a metric
+            # that freezes the HMC move.
+            average = 0.5 * (weight / total) + 0.5 / count
         covariance = np.atleast_2d(
-            np.cov(population, rowvar=False, aweights=np.asarray(weights))
+            np.cov(population, rowvar=False, aweights=average)
         )
         covariance = 0.5 * (covariance + covariance.T)
         covariance = covariance + 1e-6 * np.eye(covariance.shape[0])
         if not LaplaceOptimizer._is_usable_covariance(covariance):
+            return previous
+        # A population that collapsed to a near point still gives a positive
+        # definite matrix, but one whose scale is orders of magnitude below the
+        # previous metric; adopting it would cut the step size to nothing. Keep
+        # the previous metric in that case.
+        previous_trace = float(np.trace(np.asarray(previous, dtype=float)))
+        if previous_trace > 0.0 and float(np.trace(covariance)) < 1e-4 * previous_trace:
             return previous
         return covariance
 
