@@ -344,6 +344,41 @@ def test_multi_start_beats_a_single_bad_start(taurex_model, observation):
     )
 
 
+def test_mode_fit_polishes_a_stalled_lbfgs_with_adam(
+    data_path, observation, caplog
+):
+    """A line search that cannot make progress is backed by an Adam polish."""
+    import logging
+
+    from .conftest import build_thin_model
+
+    model = build_thin_model()
+    optimizer = LaplaceOptimizer(
+        num_samples=64,
+        max_iterations=1,
+        max_lbfgs_iterations=1,
+        gradient_tolerance=1e-12,
+    )
+    optimizer.set_model(model)
+    optimizer.set_observed(observation)
+    optimizer.enable_fit("planet_radius")
+
+    truth = np.array([1.05])
+    optimizer.update_model(truth)
+    atmosphere = Atmosphere(model, observation, fit_params=optimizer.fitting_parameters)
+    observation._obs_spectrum[:, 1] = np.asarray(
+        atmosphere.spectrum(jnp.asarray(truth, dtype=jnp.float64))
+    ).copy()
+    # Start far enough away that ten one-trial line searches cannot converge.
+    optimizer.update_model(np.array([1.45]))
+
+    with caplog.at_level(logging.INFO, logger="taurex.Jax"):
+        optimizer.compute_fit()
+
+    assert "Adam polish" in caplog.text
+    assert np.all(np.isfinite(optimizer._map))
+
+
 def test_nuts_recovers_the_posterior(taurex_model, observation):
     """NUTS returns a posterior that agrees with the Laplace approximation.
 

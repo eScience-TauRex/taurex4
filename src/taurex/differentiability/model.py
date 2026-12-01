@@ -13,9 +13,11 @@ arithmetic is re-expressed in JAX.
 
 Two choices matter for a compiled forward pass, and both are deliberate:
 
-* the flat cloud deck selects its layer window with a mask over traced
-  ``searchsorted`` bounds instead of a python slice, because a slice needs
-  concrete integers and would force a re-trace whenever the cloud top moves;
+* the flat cloud deck computes each layer's overlap with the traced
+  ``[top, bottom]`` interval and clips it at zero, instead of selecting a
+  python slice: a slice needs concrete integers and would force a re-trace
+  whenever the cloud top moves, and a discrete layer mask would make the
+  spectrum jump as the boundary crosses a layer;
 * the layer state is threaded through with :func:`jax.lax.scan` in
   :mod:`taurex.differentiability.physics` rather than a python loop.
 
@@ -673,11 +675,12 @@ def _log_boundary(
 class FlatMiePlan(ContributionPlan):
     """Flat, grey absorption between two pressures.
 
-    The layer window is chosen with ``searchsorted`` on the static pressure
-    grid, exactly as
-    :meth:`taurex.contributions.flatmie.FlatMieContribution.prepare_each` does,
-    but the ramp inside the window keeps its dependence on the two pressures,
-    so a fitted cloud top still has a gradient.
+    The sigma of each layer is the fraction of that layer inside the deck, the
+    same overlap :meth:`taurex.contributions.flatmie.FlatMieContribution`
+    computes. The overlap is kept traced and clipped at zero rather than
+    selected with a discrete layer mask, so a fitted cloud top has a continuous
+    (piecewise-linear) gradient and a mode search is not stopped by jumps at the
+    layer boundaries.
 
     Parameters
     ----------
@@ -724,18 +727,16 @@ class FlatMiePlan(ContributionPlan):
         p_left = self._log_levels[:-1]
         p_right = self._log_levels[1:]
 
-        # The layer window is fixed by searchsorted on the static pressure grid,
-        # but the bounds stay traced and the window is selected with a mask.
-        # That is what keeps the whole plan traceable: a python slice would need
-        # the layer indices as concrete integers and would re-trace the model
-        # whenever the cloud deck moved by one layer.
-        layers = jnp.arange(p_left.shape[0])
-        save_start = jnp.searchsorted(p_right, low, side="right")
-        save_stop = jnp.searchsorted(p_left[1:], high, side="right")
-        selected = (layers >= save_start) & (layers <= save_stop)
-
-        window = jnp.minimum(p_right, high) - jnp.maximum(p_left, low)
-        window = jnp.where(selected, window, 0.0)
+        # The overlap of each layer with ``[low, high]`` is already zero outside
+        # the deck, so the window is just that overlap clipped at zero. An
+        # earlier version also selected the layers with ``searchsorted`` on the
+        # static grid, but that mask is redundant and its jumps at a layer
+        # boundary made the spectrum discontinuous in the cloud-top pressure,
+        # which stalls a gradient fit. Removing it leaves the same forward
+        # values and a continuous (piecewise-linear) dependence on the boundary.
+        window = jnp.clip(
+            jnp.minimum(p_right, high) - jnp.maximum(p_left, low), 0.0, None
+        )
         # A deck that spans no layer at all leaves nothing to normalise by.
         # The numpy implementation raises there; a traced program cannot branch
         # on the value, so an empty window stays an empty window instead of
@@ -743,11 +744,7 @@ class FlatMiePlan(ContributionPlan):
         largest = jnp.max(window)
         window = window / jnp.where(largest == 0.0, jnp.ones_like(largest), largest)
 
-        sigma = jnp.where(
-            selected[:, None],
-            window[:, None] * read(values, "flat_mix_ratio"),
-            jnp.zeros_like(window[:, None]),
-        )
+        sigma = window[:, None] * read(values, "flat_mix_ratio")
         return sigma[::-1]
 
     def _fallback_surface(self) -> Array:

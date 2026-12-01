@@ -1598,12 +1598,54 @@ class LaplaceOptimizer(Optimizer):
             ) = jax.block_until_ready(solve(starts))
             self.fit_time = time.perf_counter() - started
 
+            # A quasi-Newton fit on the cloud boundary can stall at a kink of
+            # the piecewise-linear layer window: the line search keeps returning
+            # the same point and the gradient stays large. Adam needs no line
+            # search, so it is run once from the L-BFGS result and the better of
+            # the two is kept. The fallback is gated on a gradient that is far
+            # above a converged one, so a normal fit never pays for it.
+            use_adam: t.Optional[npt.NDArray[np.bool_]] = None
+            stalled_norm = float(np.max(np.asarray(gradient_norms_all)))
+            fallback_threshold = max(1e-3, 100.0 * fit_tolerance)
+            if self.smc_fit == "lbfgs" and stalled_norm > fallback_threshold:
+                adam_started = time.perf_counter()
+                adam_solve = jax.jit(run_starts_adam, device=self.device)
+                (
+                    adam_maps,
+                    _,
+                    adam_gradient_norms,
+                    adam_steps,
+                    adam_trials,
+                    adam_scores,
+                ) = jax.block_until_ready(adam_solve(u_maps_all))
+                self.fit_time += time.perf_counter() - adam_started
+                use_adam = np.asarray(adam_scores) < np.asarray(scores_all)
+                mask = jnp.asarray(use_adam)
+                u_maps_all = jnp.where(mask[:, None], adam_maps, u_maps_all)
+                gradient_norms_all = jnp.where(
+                    mask, adam_gradient_norms, gradient_norms_all
+                )
+                steps_all = jnp.where(mask, adam_steps, steps_all)
+                trials_all = jnp.where(mask, adam_trials, trials_all)
+                scores_all = jnp.where(mask, adam_scores, scores_all)
+                self.info(
+                    "Mode fit: L-BFGS stalled at gradient %.2e; Adam polish "
+                    "improved %d of %d starts",
+                    stalled_norm,
+                    int(np.count_nonzero(use_adam)),
+                    use_adam.size,
+                )
+
             # The launcher is a pure function, so choosing the best start on the
             # host costs one gather instead of a second compiled reduction.
             scores_np = np.asarray(scores_all)
             best = int(np.argmin(scores_np))
             u_map = u_maps_all[best]
-            if states_all is None:
+            if states_all is None or (
+                use_adam is not None and bool(use_adam[best])
+            ):
+                # The L-BFGS history belongs to the L-BFGS point; an Adam point
+                # has no curvature state of its own, so the Hessian is used.
                 lbfgs_state = None
             else:
                 lbfgs_state = jax.tree.map(lambda leaf: leaf[best], states_all)

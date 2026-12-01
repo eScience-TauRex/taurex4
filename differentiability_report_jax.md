@@ -124,6 +124,16 @@ pilot: a short NUTS run from the mode replaces the local Hessian with a sample
 covariance before the sampling chain starts, which captures the global
 correlations the local metric misses.
 
+The flat cloud window is the continuous overlap of each layer with the deck,
+clipped at zero, rather than a discrete layer mask. The old mask jumped the
+spectrum whenever the fitted cloud top crossed a layer boundary, which stalled
+the gradient fit and made NUTS trajectories long on that parameter; the overlap
+has the same forward value and a continuous, piecewise-linear dependence on the
+boundary. If the quasi-Newton line search still stalls at a kink, the fit is
+polished with one Adam run from the same point and the better objective is
+kept; Adam needs no line search and reaches a usable proposal mode even where
+the gradient jumps.
+
 The run logs the revision marker and the file the optimiser was imported from,
 the covariance spectrum, the NUTS leapfrogs per draw and the SMC stages, so a
 cluster run can be checked without guessing which build is installed.
@@ -175,9 +185,10 @@ and with the Laplace whitening it costs tens of gradients per draw. A chain that
 starts at one mode cannot cross to another one, so read it next to `smc` when
 the posterior is multimodal. Its wall clock is
 `num_samples * leapfrogs_per_draw`, so the two knobs that matter are the metric
-(check the logged leapfrogs; if they sit at the `max_num_doublings` ceiling,
-raise `num_warmup`) and `num_samples` (800 draws is ample for an 11-parameter
-corner plot).
+(a dense mass matrix in a 300-step warm-up corrects what the Laplace whitening
+missed; check the logged leapfrogs, and if they sit at the
+`max_num_doublings` ceiling the metric is still wrong) and `num_samples` (800
+draws is ample for an 11-parameter corner plot).
 
 `smc` is the reference posterior when it is not a Gaussian, and the only
 sampler that returns `log Z`. A stage costs
@@ -198,7 +209,8 @@ left as weaker duplicates.
 
 `submit.sh` encodes that: `./submit.sh 2 128 50 jax smc` runs 1024 particles
 from an 8-start mixture of up to 4 modes with an 8-leapfrog HMC kernel, and
-`... jax nuts` runs 800 draws over 16 chains with a 150-step warm-up. Both run
+`... jax nuts` runs 800 draws over 16 chains with a 300-step warm-up and a
+dense mass matrix. Both run
 one task per node (two nodes by default) and share the compiled programs
 through `JAX_COMPILATION_CACHE_DIR`, so the second run of a configuration skips
 the minutes of compilation.
