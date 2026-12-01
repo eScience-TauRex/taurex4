@@ -194,9 +194,6 @@ The compiled programs are shared through `JAX_COMPILATION_CACHE_DIR`, but a CPU
 executable does not always serialise, and then a rank-0 warm-up followed by a
 barrier costs two compiles instead of one. The warm-up is therefore opt-in
 (`JAX_SMC_WARM_CACHE=1`) and the ranks compile in parallel by default.
-`submit.sh` also checks that the optimizer imports from this checkout and stops
-before submitting when it does not, because a stale non-editable install silently
-runs old code; reinstall with `python -m pip install -e . --no-deps`.
 
 ## Which sampler
 

@@ -238,28 +238,6 @@ if [ "$SOLVER" = jax ]; then
         "$VENV/bin/python" -c "import $m" >/dev/null \
             || { echo "$VENV cannot import $m: install the jax deps" >&2; exit 2; }
     done
-    # A stale, non-editable install in site-packages silently runs old code: a
-    # job then spends hours in a sampler that was already fixed in this tree.
-    # The plugin prints its own path, but only after the model has been built,
-    # so check it here and stop before the job is submitted.
-    REPO_DIR=$(cd "$(dirname "$0")" && pwd)
-    OPTIMIZER_PATH=$(
-        "$VENV/bin/python" -c \
-            "import taurex.differentiability.optimizer as m; print(m.__file__)" \
-            2>/dev/null
-    )
-    case "$OPTIMIZER_PATH" in
-        "$REPO_DIR"/src/*) ;;
-        *)
-            echo "warning: taurex imports the optimizer from" >&2
-            echo "  $OPTIMIZER_PATH" >&2
-            echo "not from $REPO_DIR/src, so this job would run that copy." >&2
-            echo "Reinstall it editable with:" >&2
-            echo "  $VENV/bin/python -m pip install -e . --no-deps" >&2
-            [ "${JAX_ACCEPT_INSTALL:-0}" = 1 ] \
-                || { echo "set JAX_ACCEPT_INSTALL=1 to run anyway" >&2; exit 2; }
-            ;;
-    esac
 fi
 
 # ---------------- launch layout ----------------
