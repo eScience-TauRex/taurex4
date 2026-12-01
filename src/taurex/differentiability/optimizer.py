@@ -94,6 +94,18 @@ _SMC_PROPOSAL_DOF = 4.0
 _SMC_PRIOR_MIX = 0.1
 """Prior share of the SMC proposal, which bounds the importance weights."""
 
+_SMC_BROAD_MIX = 0.25
+"""Share of the non-prior proposal mass given to a prior-scale Student-t.
+
+The mode covariance is a local, often strongly anisotropic Gaussian. When the
+posterior is a broad or curved ridge, even a correctly centred Gaussian can be
+too narrow by orders of magnitude in some direction, and multiplying the whole
+covariance (the scale search) cannot fix a single direction. A defensive
+t-Student at the prior scale around the best mode keeps those particles' weights
+finite, at the price of a small loss of efficiency where the local Gaussian was
+already right.
+"""
+
 _SMC_TARGET_ACCEPT = 0.8
 """HMC acceptance rate the step size of the SMC inner kernel aims for."""
 
@@ -1233,6 +1245,16 @@ class LaplaceOptimizer(Optimizer):
             """
             return objective(u) - log_transform_jacobian(u)
 
+        # For the posterior samplers the mode is the maximum of the density
+        # they target, so it includes the transform Jacobian. Without it the
+        # optimum can sit exactly on a prior bound, where the covariance is the
+        # Jacobian's curvature rather than the posterior's and the proposal is a
+        # spike. The Laplace baseline keeps the chi-squared optimum it has always
+        # reported; it is the cheap point estimate, not the sampler seed.
+        mode_objective = (
+            nuts_objective if self.sampler in ("nuts", "smc") else objective
+        )
+
         def log_likelihood_u(u: Array) -> Array:
             """Log likelihood at an unconstrained vector.
 
@@ -1337,7 +1359,7 @@ class LaplaceOptimizer(Optimizer):
             # costs a forward pass rather than a forward and a backward one.
             # This reuses the value and gradient stored at the last accepted
             # point instead of recomputing them.
-            value_and_grad = optax.value_and_grad_from_state(objective)
+            value_and_grad = optax.value_and_grad_from_state(mode_objective)
             zero = jnp.zeros((), dtype=jnp.int32)
 
             def condition(carry):
@@ -1355,7 +1377,7 @@ class LaplaceOptimizer(Optimizer):
                     u_current,
                     value=value,
                     grad=gradient,
-                    value_fn=objective,
+                    value_fn=mode_objective,
                 )
                 u_next = optax.apply_updates(u_current, updates)
                 taken = jnp.asarray(
@@ -1411,7 +1433,7 @@ class LaplaceOptimizer(Optimizer):
             u_maps, states, gradient_norms, steps, trials = jax.lax.map(
                 run, starts
             )
-            scores = jax.lax.map(objective, u_maps)
+            scores = jax.lax.map(mode_objective, u_maps)
             return u_maps, states, gradient_norms, steps, trials, scores
 
         def run_starts_adam(starts: Array) -> t.Tuple[t.Any, ...]:
@@ -1441,18 +1463,18 @@ class LaplaceOptimizer(Optimizer):
                 def body(_: t.Any, carry: t.Any) -> t.Any:
                     point, state = carry
                     updates, state = solver.update(
-                        jax.grad(objective)(point), state, point
+                        jax.grad(mode_objective)(point), state, point
                     )
                     return optax.apply_updates(point, updates), state
 
                 point, _ = jax.lax.fori_loop(
                     0, fit_iterations, body, (u0, solver.init(u0))
                 )
-                gradient = jax.grad(objective)(point)
+                gradient = jax.grad(mode_objective)(point)
                 return (
                     point,
                     jnp.linalg.norm(gradient, ord=jnp.inf),
-                    objective(point),
+                    mode_objective(point),
                 )
 
             u_maps, gradient_norms, scores = jax.lax.map(one_start, starts)
@@ -1476,7 +1498,10 @@ class LaplaceOptimizer(Optimizer):
         else:
             starts = u[None, :]
 
-        hessian_of = jax.jit(jax.hessian(objective), device=self.device)
+        hessian_function = (
+            nuts_objective if self.sampler in ("nuts", "smc") else objective
+        )
+        hessian_of = jax.jit(jax.hessian(hessian_function), device=self.device)
         transform_of = jax.jit(parameters_of, device=self.device)
         jacobian_of = jax.jit(jax.jacobian(parameters_of), device=self.device)
 
@@ -1616,12 +1641,22 @@ class LaplaceOptimizer(Optimizer):
                 # stop here rather than on the gradient tolerance. Saying so is
                 # the difference between "this is the mode" and "this is as far
                 # as the fit got"; the point returned is the best one it found.
+                # The worst component names the parameter that is not settling,
+                # which on a cloud retrieval is usually a piecewise-linear cloud
+                # boundary rather than a smooth curvature direction.
+                gradient_at_map = np.asarray(
+                    jax.jit(jax.grad(mode_objective), device=self.device)(u_map)
+                )
+                worst = int(np.argmax(np.abs(gradient_at_map)))
                 self.warning(
                     "The quasi-Newton fit reached its iteration limit after %d "
-                    "steps with gradient norm %.3e, above the tolerance %.3e",
+                    "steps with gradient norm %.3e, above the tolerance %.3e "
+                    "(largest component %s = %.3e)",
                     self.iterations,
                     float(gradient_norm),
                     fit_tolerance,
+                    self.fit_names[worst],
+                    float(gradient_at_map[worst]),
                 )
 
             theta_full = transform_of(u_map)
@@ -1694,10 +1729,7 @@ class LaplaceOptimizer(Optimizer):
                     )
                 full_hessian = None
                 if covariance_u is None:
-                    nuts_hessian_of = jax.jit(
-                        jax.hessian(nuts_objective), device=self.device
-                    )
-                    full_hessian = np.asarray(nuts_hessian_of(u_map))
+                    full_hessian = np.asarray(hessian_of(u_map))
                     covariance, variance_scale = self._covariance_from_hessian(
                         full_hessian
                     )
@@ -1713,11 +1745,7 @@ class LaplaceOptimizer(Optimizer):
                     # prior as its posterior, and the prior's variance is the
                     # right whitening there.
                     if full_hessian is None:
-                        full_hessian = np.asarray(
-                            jax.jit(
-                                jax.hessian(nuts_objective), device=self.device
-                            )(u_map)
-                        )
+                        full_hessian = np.asarray(hessian_of(u_map))
                     prior_hessian = np.asarray(
                         jax.jit(jax.hessian(log_prior_u), device=self.device)(u_map)
                     )
@@ -1824,10 +1852,7 @@ class LaplaceOptimizer(Optimizer):
             if self.sampler == "nuts":
                 # The mass matrix has to describe the same density the sampler
                 # targets, so the Hessian here includes the transform Jacobian.
-                nuts_hessian_of = jax.jit(
-                    jax.hessian(nuts_objective), device=self.device
-                )
-                full_hessian = np.asarray(nuts_hessian_of(u_map))
+                full_hessian = np.asarray(hessian_of(u_map))
                 covariance, variance_scale = self._covariance_from_hessian(
                     full_hessian
                 )
@@ -2430,6 +2455,30 @@ class LaplaceOptimizer(Optimizer):
                 mode_u = u_map_np[None, :]
                 mode_cov = covariance_np[None, :, :]
                 mode_weights = np.ones(1, dtype=float)
+            n_modes = mode_u.shape[0]
+            # The HMC metric is the mass-weighted covariance of the real modes;
+            # the broad defensive component below is a proposal device and must
+            # not widen the metric used to move the particles.
+            if n_modes > 1:
+                metric_cov = np.einsum("k,kij->ij", mode_weights, mode_cov)
+                metric_cov = 0.5 * (metric_cov + metric_cov.T)
+                if not self._is_usable_covariance(metric_cov):
+                    metric_cov = np.asarray(mode_cov[0], dtype=float)
+            else:
+                metric_cov = covariance_np
+            # A prior-scale Student-t at the best mode. The prior share alone is
+            # spread over the whole prior volume and rarely lands near a narrow
+            # posterior; this component is broad enough to cover a sloppy ridge
+            # while still centred where the modes are.
+            broad_mix = _SMC_BROAD_MIX
+            mode_u = np.vstack([mode_u, u_map_np[None, :]])
+            mode_cov = np.concatenate(
+                [mode_cov, (prior_variance * np.eye(dimension))[None]], axis=0
+            )
+            mode_weights = np.concatenate(
+                [mode_weights * (1.0 - broad_mix), [broad_mix]]
+            )
+            mode_weights = mode_weights / mode_weights.sum()
             mode_count = mode_u.shape[0]
             mode_factors = np.linalg.cholesky(mode_cov)
             mode_log_det = np.sum(
@@ -2450,12 +2499,13 @@ class LaplaceOptimizer(Optimizer):
             chosen = np.clip(component - 1, 0, mode_count - 1)
             target_count = self.smc_target_ess * particles_count
             polish_count = self.smc_polish_ess * particles_count
-            if mode_count > 1:
+            if n_modes > 1:
                 self.info(
-                    "SMC: mixture proposal over %d modes (weights %s); the "
-                    "prior share stays %.2f",
-                    mode_count,
-                    np.array2string(mode_weights, precision=3),
+                    "SMC: mixture proposal over %d modes (weights %s) plus a "
+                    "prior-scale component (%.2f); the prior share stays %.2f",
+                    n_modes,
+                    np.array2string(mode_weights[:-1], precision=3),
+                    mode_weights[-1],
                     _SMC_PRIOR_MIX,
                 )
 
@@ -2535,7 +2585,7 @@ class LaplaceOptimizer(Optimizer):
             # the one-stage shortcut, so the scale is chosen by ESS rather than
             # guessed.
             best: t.Optional[t.Tuple] = None
-            for scale in (1.0, 2.0, 4.0, 8.0, 16.0):
+            for scale in (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0):
                 candidate = proposal_at(scale)
                 if best is None or candidate[5] > best[5]:
                     best, proposal_scale = candidate, scale
@@ -2550,20 +2600,8 @@ class LaplaceOptimizer(Optimizer):
                 proposal_ess,
                 k_hat,
             ) = best
-            if mode_count > 1:
-                # The HMC metric has to be shared by every mode, so it is the
-                # mass-weighted average covariance rather than the local
-                # Hessian of the best one. The mixture itself is the proposal
-                # and the weights are still exact.
-                metric = np.einsum("k,kij->ij", mode_weights, mode_cov)
-                covariance_np = 0.5 * (metric + metric.T)
-                if not self._is_usable_covariance(covariance_np):
-                    self.warning(
-                        "SMC: the mass-weighted metric is not positive "
-                        "definite; keeping the best mode's covariance as the "
-                        "HMC metric"
-                    )
-                    covariance_np = mode_cov[0]
+            if n_modes > 1:
+                covariance_np = metric_cov
             if proposal_scale != 1.0:
                 self.info(
                     "SMC: widened the proposal covariance by %.0f to reach "
@@ -3374,10 +3412,6 @@ class LaplaceOptimizer(Optimizer):
 
         while beta < 1.0 and stage < self.smc_max_steps:
             stage += 1
-            remaining = min(self.smc_max_delta, 1.0 - beta)
-            delta = choose_delta(log_like, self.smc_target_ess, remaining)
-            if self.smc_min_delta > 0.0:
-                delta = max(delta, min(self.smc_min_delta, remaining))
             indices = resample_indices(weights, 104729 * stage)
             positions = positions[indices]
             key, stage_key = jax.random.split(key)
@@ -3399,6 +3433,15 @@ class LaplaceOptimizer(Optimizer):
                 f"stage {stage}",
                 self.warning,
             )
+            # Choose the increment from the likelihood of the particles that
+            # will actually be reweighted, after the move. The increment used
+            # to be chosen before it; an accepted move that changed the
+            # likelihood then made the predicted ESS wrong and could collapse
+            # the population in a single stage.
+            remaining = min(self.smc_max_delta, 1.0 - beta)
+            delta = choose_delta(log_like, self.smc_target_ess, remaining)
+            if self.smc_min_delta > 0.0:
+                delta = max(delta, min(self.smc_min_delta, remaining))
             log_increment = delta * log_like
             log_z += float(
                 scipy_special.logsumexp(log_increment)
@@ -3408,9 +3451,12 @@ class LaplaceOptimizer(Optimizer):
                 log_increment - scipy_special.logsumexp(log_increment)
             )
             ess_value = 1.0 / float(np.sum(weights**2))
-            # the metric follows the population, which is global here: no
-            # communication, and no Hessian
-            metric_np = self._particle_metric(positions, weights, metric_np)
+            # The metric follows the population, which is global here: no
+            # communication, and no Hessian. A collapsed stage has no usable
+            # spread, so it keeps the previous metric instead of shrinking to
+            # a point and freezing the next HMC move.
+            if ess_value >= 0.1 * particles_count:
+                metric_np = self._particle_metric(positions, weights, metric_np)
             log_z_variance += (
                 max(particles_count / max(ess_value, 1.0) - 1.0, 0.0)
                 / particles_count

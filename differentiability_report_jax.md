@@ -56,16 +56,22 @@ picks what happens next, all of it off that one fit:
   ``n_starts > 1`` the Student-t is replaced by a weighted mixture of the
   distinct modes the multi-start found, which is what keeps the importance
   weights alive when the posterior splits between a cloudy and a clear
-  solution. When the proposal carries the posterior the run spends no gradients
+  solution. A further prior-scale Student-t at the best mode is always part of
+  the defensive mixture: a local Gaussian can be too narrow by orders of
+  magnitude along a sloppy ridge, and the covariance-scale search cannot fix a
+  single direction. When the proposal carries the posterior the run spends no gradients
   at all; the sum of the stage normalising constants is the Bayesian evidence.
   The zero-gradient shortcut is
   taken only when the proposal weights pass the `k-hat <= 0.7` check as well as
   the ESS check; a heavy-tailed proposal is tempered instead. The posterior is
   the weighted particle population, so `num_particles` is also its resolution:
-  the class default of 128 leaves about 75 effective draws, and 512 or more are
-  needed for a posterior comparable to a nested run. `smc_start = prior` is the
+  the class default of 128 leaves about 75 effective draws, and 1024 are used
+  for a posterior comparable to a nested run. `smc_start = prior` is the
   slower, multi-modal fallback; `smc_fit = lbfgs` leaves the inverse Hessian that
-  the proposal and the metric start from.
+  the proposal and the metric start from. The posterior samplers fit the mode
+  of the density they target, transform Jacobian included, so the mode is
+  interior rather than on a prior bound where the covariance would describe
+  the Jacobian and not the posterior.
 
 The samplers report the sample covariance; `smc` reports the weighted one. All
 three go through the usual `get_solution`, `get_samples` and `get_weights`, so
@@ -103,19 +109,20 @@ different things look like that, and they need different treatment.
 
 The proposal also has to survive a posterior that bends away from the local
 Hessian or is multimodal. Before committing to a tempering ladder, SMC tries the
-mixture proposal at covariance scales 1, 2, 4, 8 and 16, stops at the first
-scale whose importance ESS clears the shortcut target, and otherwise keeps the
-best one; each trial is one likelihood sweep, against the dozens of stages a
+mixture proposal at covariance scales 1, 2, 4, 8, 16, 32 and 64, stops at the
+first scale whose importance ESS clears the shortcut target, and otherwise keeps
+the best one; each trial is one likelihood sweep, against the dozens of stages a
 rejected proposal would need. The components of that mixture are the distinct
 modes found by the multi-start (``n_starts``), weighted by their posterior
-height and merged when two starts converge within ``smc_mode_merge``: a single
-Gaussian around one mode puts almost no mass in a second basin, collapses the
-weights onto one particle, and is exactly the case that used to spend hours on
-a ladder. If no scale clears the polish threshold the run says the posterior is
-outside the Gaussian basin instead of spending hours on a ladder that cannot
-reach it. For NUTS the same idea is the pilot: a short NUTS run from the mode
-replaces the local Hessian with a sample covariance before the sampling chain
-starts, which captures the global correlations the local metric misses.
+height and merged when two starts converge within ``smc_mode_merge``, plus the
+prior-scale component above: a single Gaussian around one mode puts almost no
+mass in a second basin, collapses the weights onto one particle, and is exactly
+the case that used to spend hours on a ladder. If no scale clears the polish
+threshold the run says the posterior is outside the Gaussian basin instead of
+spending hours on a ladder that cannot reach it. For NUTS the same idea is the
+pilot: a short NUTS run from the mode replaces the local Hessian with a sample
+covariance before the sampling chain starts, which captures the global
+correlations the local metric misses.
 
 The run logs the revision marker and the file the optimiser was imported from,
 the covariance spectrum, the NUTS leapfrogs per draw and the SMC stages, so a
@@ -152,8 +159,8 @@ node with XLA spreading each compiled program over that node's cores, and the
 sampler itself shards over the nodes: SMC splits the particle axis, NUTS splits
 the chains (``num_chains`` must be at least the node count) and laplace only
 fits and broadcasts. Two nodes therefore halve an SMC ladder or a NUTS run;
-``submit.sh`` raises a JAX sampler to two nodes unless ``JAX_MIN_NODES=1`` is
-exported. ``poetry.lock`` has no `jax`, `optax` or `blackjax`: run `poetry lock`
+``submit.sh`` raises ``smc`` and ``nuts`` to two nodes unless
+``JAX_MIN_NODES=1`` is exported, while ``laplace`` keeps the nodes it is given. ``poetry.lock`` has no `jax`, `optax` or `blackjax`: run `poetry lock`
 first.
 
 ## Which sampler
@@ -189,7 +196,7 @@ without its fallback, and `mclmc` was only worth its `O(step^2)` bias when one
 gradient was much cheaper than a NUTS trajectory; both are gone rather than
 left as weaker duplicates.
 
-`submit.sh` encodes that: `./submit.sh 2 128 50 jax smc` runs 512 particles
+`submit.sh` encodes that: `./submit.sh 2 128 50 jax smc` runs 1024 particles
 from an 8-start mixture of up to 4 modes with an 8-leapfrog HMC kernel, and
 `... jax nuts` runs 800 draws over 16 chains with a 150-step warm-up. Both run
 one task per node (two nodes by default) and share the compiled programs

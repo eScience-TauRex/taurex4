@@ -17,13 +17,14 @@
 # shards the chains (num_chains must be at least the node count), and laplace
 # fits on rank 0 and broadcasts. multinest runs taurex3 under mpirun.
 #
-# A jax sampler is raised to JAX_MIN_NODES (default 2) when fewer nodes are
-# requested, because the second node halves an smc ladder or a nuts run; export
-# JAX_MIN_NODES=1 to disable that.
+# A sharded jax sampler (nuts, smc) is raised to JAX_MIN_NODES (default 2)
+# when fewer nodes are requested, because the second node halves an smc ladder
+# or a nuts run. laplace does not shard, so it keeps the nodes it is given.
+# Export JAX_MIN_NODES=1 to disable the raise.
 #
 # The hyperparameters below are set for one final posterior on the 11-parameter
 # WFC3 fit: a multi-start mode fit that also finds the second (cloud/chemistry)
-# basin for the smc mixture, 800 NUTS draws, and 512 SMC particles started
+# basin for the smc mixture, 800 NUTS draws, and 1024 SMC particles started
 # from the modes so the proposal does the work. Compiled programs are cached in
 # $JAX_CACHE_DIR, so only the first run pays the minutes of compilation.
 #
@@ -33,7 +34,7 @@
 #   JAX_NUM_CHAINS=16       nuts chains; must be at least the MPI node count
 #   JAX_NUM_WARMUP=150      nuts warm-up steps, per chain
 #   JAX_MAX_NUM_DOUBLINGS=8 nuts trajectory cap, at most 2**8 leapfrogs
-#   JAX_NUM_PARTICLES=512   smc particles; also its posterior resolution
+#   JAX_NUM_PARTICLES=1024  smc particles; also its posterior resolution
 #   JAX_SMC_HMC_STEPS=8     smc leapfrogs per particle per stage
 #   JAX_SMC_BATCH_SIZE=32   smc particles per vmapped batch (memory knob)
 #   JAX_N_STARTS=8          mode-search starts; smc uses them for its mixture
@@ -42,11 +43,11 @@
 #   JAX_SMC_MODE_MERGE=0.5  distance below which two starts are one mode
 #   JAX_PILOT_WARMUP=100    nuts: NUTS pilot warm-up before the sampling
 #   JAX_PILOT_SAMPLES=200   nuts: pilot draws blended into the covariance
-#   JAX_PILOT_BLEND=0.3     nuts: Laplace weight in that blend
+#   JAX_PILOT_BLEND=0.5     nuts: Laplace weight in that blend
 #   JAX_PRIOR_DOMINATED_SIGMA=3  sampler: data/prior error ratio above which a
 #                           flat direction is whitened with the prior scale
 #   JAX_CACHE_DIR=$PWD/.jax_cache   exported as JAX_COMPILATION_CACHE_DIR
-#   LIGHT=1 EXCLUSIVE=1 PARTITION=rome TIME=03:00:00 SCRIPT_DIR=/tmp/taurex_submit
+#   LIGHT=1 EXCLUSIVE=1 PARTITION=rome TIME=04:00:00 SCRIPT_DIR=/tmp/taurex_submit
 
 usage() {
     echo "usage: $0 <nodes> <ranks-per-node> <resolution-k> [jax|original] [multinest|laplace|nuts|smc]" >&2
@@ -85,9 +86,9 @@ if [ "$SOLVER" = jax ] && [ "$BRANCH" != jax ]; then
 fi
 
 # One task per node is what lets each node's XLA use all of its cores, and a
-# second node halves an smc ladder or a nuts run. A jax sampler therefore takes
-# two nodes unless the caller insists on one (JAX_MIN_NODES=1).
-if [ "$SOLVER" = jax ]; then
+# second node halves an smc ladder or a nuts run. Those two therefore take two
+# nodes unless the caller insists on one (JAX_MIN_NODES=1).
+if [ "$SOLVER" = jax ] && [ "$JAX_SAMPLER" != laplace ]; then
     JAX_MIN_NODES=${JAX_MIN_NODES:-2}
     if [ "$NODES" -lt "$JAX_MIN_NODES" ]; then
         echo "jax $JAX_SAMPLER: raising ${NODES} node(s) to ${JAX_MIN_NODES}" \
@@ -101,7 +102,7 @@ JAX_NUM_SAMPLES=${JAX_NUM_SAMPLES:-800}
 JAX_NUM_CHAINS=${JAX_NUM_CHAINS:-16}
 JAX_NUM_WARMUP=${JAX_NUM_WARMUP:-150}
 JAX_MAX_NUM_DOUBLINGS=${JAX_MAX_NUM_DOUBLINGS:-8}
-JAX_NUM_PARTICLES=${JAX_NUM_PARTICLES:-512}
+JAX_NUM_PARTICLES=${JAX_NUM_PARTICLES:-1024}
 JAX_SMC_HMC_STEPS=${JAX_SMC_HMC_STEPS:-8}
 JAX_SMC_BATCH_SIZE=${JAX_SMC_BATCH_SIZE:-32}
 JAX_N_STARTS=${JAX_N_STARTS:-8}
@@ -110,7 +111,7 @@ JAX_SMC_MODES=${JAX_SMC_MODES:-4}
 JAX_SMC_MODE_MERGE=${JAX_SMC_MODE_MERGE:-0.5}
 JAX_PILOT_WARMUP=${JAX_PILOT_WARMUP:-100}
 JAX_PILOT_SAMPLES=${JAX_PILOT_SAMPLES:-200}
-JAX_PILOT_BLEND=${JAX_PILOT_BLEND:-0.3}
+JAX_PILOT_BLEND=${JAX_PILOT_BLEND:-0.5}
 JAX_PRIOR_DOMINATED_SIGMA=${JAX_PRIOR_DOMINATED_SIGMA:-3}
 
 if [ "$SOLVER" = jax ] && [ "$JAX_SAMPLER" = nuts ] \
@@ -124,7 +125,7 @@ fi
 # chain or the proposal, so it stops at a looser gradient and fewer steps.
 case "$JAX_SAMPLER" in
     laplace) JAX_FIT_ITERATIONS=200; JAX_GRAD_TOL=1e-10 ;;
-    *)       JAX_FIT_ITERATIONS=100; JAX_GRAD_TOL=1e-4 ;;
+    *)       JAX_FIT_ITERATIONS=200; JAX_GRAD_TOL=1e-4 ;;
 esac
 
 JAX_BLOCK=
@@ -195,7 +196,7 @@ fi
 # of each task: XLA spreads every compiled program over those cores. With more
 # than one node the tasks are MPI ranks and the sampler shards over them.
 NTASKS_PER_NODE=128
-TIME=${TIME:-03:00:00}
+TIME=${TIME:-04:00:00}
 [ "$RANKS_PER_NODE" -le "$NTASKS_PER_NODE" ] || {
     echo "$RANKS_PER_NODE ranks/node does not fit in a node of $NTASKS_PER_NODE cores" >&2
     exit 2
