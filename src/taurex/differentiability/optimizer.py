@@ -59,7 +59,7 @@ from .model import Atmosphere
 
 Array = jax.Array
 
-_OPTIMIZER_REVISION = "2026-12 numpyro only NUTS"
+_OPTIMIZER_REVISION = "2026-12 chunked numpyro NUTS"
 """Marker printed at the start of a fit, so a stale cluster install is visible."""
 
 _NON_FINITE_OBJECTIVE = 1e10
@@ -393,6 +393,25 @@ _NUTS_MIN_CHAINS = 4
 """Fewest chains a split-chain diagnostic is meaningful with."""
 
 _NUTS_INIT_SCALE = 0.5
+"""Spread of the non-mode NUTS starts, in whitened units."""
+
+_NUTS_CHUNK_DRAWS = 32
+"""Draws per NUTS chunk when the run is long enough to be split.
+
+One compiled NUTS call prints nothing until it ends, so a job that spends two
+hours in it is indistinguishable from one that hung. Splitting the draws into
+equal chunks costs nothing (the compiled program is the same length, so it is
+built once) and lets the run report draws, leapfrogs, divergences and elapsed
+time as it goes, and stop as soon as the pooled diagnostics pass.
+"""
+
+_NUTS_AUTO_CHUNK_MIN = 96
+"""Shortest chain that is split into chunks automatically.
+
+Below this the whole chain is a single call: the per-chunk collective and
+diagnostics would be a measurable share of a run that is already brief, and
+the unit tests and small fits want exactly the requested number of draws.
+"""
 """Spread of the per-chain NUTS starting points in the whitened space.
 
 Multi-chain warm-up starts every chain at its own point, so the chains are not
@@ -1022,6 +1041,12 @@ class LaplaceOptimizer(Optimizer):
         num_chains: t.Optional[int] = 4,
         max_num_doublings: t.Optional[int] = 10,
         dense_mass_matrix: t.Optional[bool] = False,
+        nuts_progress: t.Optional[bool] = False,
+        nuts_target_accept: t.Optional[float] = 0.8,
+        nuts_find_step: t.Optional[bool] = False,
+        nuts_chunk: t.Optional[int] = 0,
+        nuts_early_stop: t.Optional[bool] = False,
+        nuts_min_draws: t.Optional[int] = 100,
         num_particles: t.Optional[int] = 128,
         num_mcmc_steps: t.Optional[int] = 1,
         smc_hmc_steps: t.Optional[int] = 3,
@@ -1217,6 +1242,49 @@ class LaplaceOptimizer(Optimizer):
             needs ``num_warmup`` to be at least a few times the number of
             fitted parameters to estimate the matrix, and it changes nothing
             when the Laplace whitening was already accurate.
+
+        nuts_progress:
+            Draw NumPyro's progress bar. The whole NUTS run is one compiled
+            call, so without it the job says nothing between the first line and
+            the end; a run that takes hours is indistinguishable from a hung
+            one. It is off by default because a batch log does not want a
+            carriage-return bar, and on for the cluster submitter.
+
+        nuts_target_accept:
+            Acceptance rate NumPyro's dual averaging aims for in the warm-up
+            (default 0.8). A lower value makes longer steps and therefore
+            shorter trajectories and fewer model gradients per draw, at the
+            cost of more divergent transitions; a higher one does the reverse.
+            With the Laplace whitening already in place 0.8 is close to the
+            cheapest setting that stays bias free.
+
+        nuts_find_step:
+            Let NumPyro pick the initial step size with its own heuristic
+            instead of starting from one. The whitening makes a step of order
+            one reasonable, so this is off by default; turn it on when the
+            Laplace covariance is old or the warm-up reports divergences.
+
+        nuts_chunk:
+            Draws per NUTS chunk (default 0, automatic). The draws are split
+            into equal chunks of this length so the run reports as it goes and
+            can stop early; all chunks share one compiled program. Zero splits
+            only chains of at least :data:`_NUTS_AUTO_CHUNK_MIN` draws, into
+            chunks of :data:`_NUTS_CHUNK_DRAWS`; a positive value is used as
+            is. The total is padded up by less than one chunk when the chain
+            length does not divide.
+
+        nuts_early_stop:
+            Stop drawing when the pooled rank-normalised split R-hat, bulk ESS
+            and divergence count pass the convergence test, instead of always
+            spending the full ``num_samples`` (default off). The check runs at
+            every chunk boundary over the chains of every MPI rank, so all
+            ranks stop together. A posterior that has converged in 400 draws no
+            longer pays for 3000.
+
+        nuts_min_draws:
+            Draws per chain that must be collected before ``nuts_early_stop``
+            may fire (default 100). R-hat from a handful of draws is noise, so
+            this is the floor that keeps the early stop from trusting it.
 
         num_particles:
             Number of particles the ``smc`` sampler carries. It defaults to
@@ -1422,6 +1490,17 @@ class LaplaceOptimizer(Optimizer):
         self.num_chains = max(1, int(num_chains))
         self.max_num_doublings = int(max_num_doublings)
         self.dense_mass_matrix = _as_bool(dense_mass_matrix)
+        self.nuts_progress = _as_bool(nuts_progress)
+        self.nuts_target_accept = float(nuts_target_accept)
+        if not 0.0 < self.nuts_target_accept < 1.0:
+            raise ValueError(
+                "nuts_target_accept must lie in (0, 1), "
+                f"not {nuts_target_accept!r}"
+            )
+        self.nuts_find_step = _as_bool(nuts_find_step)
+        self.nuts_chunk = max(0, int(nuts_chunk))
+        self.nuts_early_stop = _as_bool(nuts_early_stop)
+        self.nuts_min_draws = max(1, int(nuts_min_draws))
         self.num_particles = int(
             self.num_samples if num_particles is None else num_particles
         )
@@ -4410,17 +4489,21 @@ class LaplaceOptimizer(Optimizer):
         )
         return blended_u, info
 
-    def _nuts_finish(
+    def _nuts_pooled(
         self,
         v_chains: Array,
         u_map: Array,
         factor: Array,
         transform_of: t.Callable[[Array], Array],
         divergences: int,
-    ) -> npt.NDArray[np.float64]:
-        """Turn whitened chains into parameter draws and report convergence."""
+    ) -> t.Tuple[npt.NDArray[np.float64], t.Dict[str, t.Any]]:
+        """Pool every rank's chains and run the convergence diagnostics.
+
+        The collective is symmetric, so every rank must call it; the chunked
+        loop relies on that to decide to stop, and the final report uses the
+        same code so the two cannot disagree.
+        """
         from taurex.mpi import allgather
-        from taurex.mpi import get_rank
 
         positions_chains = u_map[None, None, :] + v_chains @ factor.T
         theta_chains = np.asarray(transform_of(positions_chains))
@@ -4435,6 +4518,22 @@ class LaplaceOptimizer(Optimizer):
             all_chains,
             self.fit_names[: self._n_physical],
             total_divergences,
+        )
+        return all_chains, diagnostics
+
+    def _nuts_finish(
+        self,
+        v_chains: Array,
+        u_map: Array,
+        factor: Array,
+        transform_of: t.Callable[[Array], Array],
+        divergences: int,
+    ) -> npt.NDArray[np.float64]:
+        """Turn whitened chains into parameter draws and report convergence."""
+        from taurex.mpi import get_rank
+
+        all_chains, diagnostics = self._nuts_pooled(
+            v_chains, u_map, factor, transform_of, divergences
         )
         self._nuts_parameters["diagnostics"] = diagnostics
         rank = get_rank()
@@ -4459,6 +4558,73 @@ class LaplaceOptimizer(Optimizer):
             )
         return all_chains.reshape(-1, self._n_physical)
 
+    def _nuts_plan(self, steps_per_chain: int) -> t.Tuple[int, int]:
+        """Chunk length and count for a chain of ``steps_per_chain`` draws.
+
+        Every chunk has the same length, so the compiled scan is built once and
+        reused; the total is padded up by less than one chunk when the length
+        does not divide. A short chain is left as a single call, which is the
+        behaviour the unit tests and small fits expect.
+        """
+        requested = self.nuts_chunk
+        if requested <= 0:
+            if steps_per_chain < _NUTS_AUTO_CHUNK_MIN:
+                return steps_per_chain, 1
+            requested = _NUTS_CHUNK_DRAWS
+        requested = max(1, min(requested, steps_per_chain))
+        n_chunks = -(-steps_per_chain // requested)
+        chunk = -(-steps_per_chain // n_chunks)
+        return chunk, -(-steps_per_chain // chunk)
+
+    @staticmethod
+    def _nuts_metric_summary(
+        adapt: t.Any, chains: int, dimension: int, dense: bool
+    ) -> t.Dict[str, float]:
+        """Step size and inverse-mass condition number from the warm-up.
+
+        The inverse mass is what NUTS measured the posterior to be, in the
+        whitened coordinates. If the Laplace whitening was right it is close to
+        the identity, of order one; a condition number far from one says that
+        the warm-up had to undo a wrong metric, which is the usual reason a
+        trajectory becomes long.
+
+        The stored metric has no metadata that says whether it is diagonal or
+        dense, and a single dense matrix and a batch of diagonal ones can have
+        the same array shape; the layout the sampler was built with is passed
+        in explicitly rather than guessed.
+        """
+        summary: t.Dict[str, float] = {}
+        if adapt is None:
+            return summary
+        step = np.asarray(getattr(adapt, "step_size", np.nan), dtype=float)
+        if step.size and np.any(np.isfinite(step)):
+            summary["warmup_step_size"] = float(np.nanmean(step))
+        metric = getattr(adapt, "inverse_mass_matrix", None)
+        if isinstance(metric, dict):
+            metric = next(iter(metric.values()), None)
+        if metric is None:
+            return summary
+        values = np.asarray(metric, dtype=float)
+        chains = max(1, int(chains))
+        dimension = max(1, int(dimension))
+        try:
+            if dense:
+                values = values.reshape(chains, dimension, dimension)
+                eigenvalues = np.linalg.eigvalsh(values)
+            else:
+                eigenvalues = values.reshape(chains, dimension)
+        except ValueError:
+            # An unexpected layout is a diagnostic, not a reason to fail the
+            # run: the sampler itself owns the metric.
+            return summary
+        eigenvalues = np.abs(eigenvalues)
+        smallest = np.maximum(eigenvalues.min(axis=-1), 1e-300)
+        ratio = eigenvalues.max(axis=-1) / smallest
+        if np.any(np.isfinite(ratio)):
+            summary["metric_condition"] = float(np.nanmedian(ratio))
+        summary["metric_mean"] = float(np.nanmean(eigenvalues))
+        return summary
+
     def _run_nuts(
         self,
         objective: t.Callable[[Array], Array],
@@ -4473,6 +4639,13 @@ class LaplaceOptimizer(Optimizer):
         covariance is the Laplace one, so each trajectory is short. ``MCMC``
         vectorises the chains on a rank, so the window adaptation adapts all of
         them at once, and each rank draws its own shard of the chains.
+
+        The run is split into equal chunks after a visible warm-up. A single
+        compiled call says nothing until it ends, so a slow job cannot be told
+        from a hung one, and a chain that converged in 400 draws still pays for
+        the whole budget. Each chunk reports its leapfrogs, divergences and
+        elapsed time, and with ``nuts_early_stop`` the pooled diagnostics are
+        checked at every boundary so every rank stops together once they pass.
         """
         _, _, _, MCMC, NUTS = _numpyro_modules()
 
@@ -4494,6 +4667,8 @@ class LaplaceOptimizer(Optimizer):
         model = _numpyro_model(objective, map_j, factor)
 
         steps_per_chain = max(1, self.num_samples // self.num_chains)
+        chunk, n_chunks = self._nuts_plan(steps_per_chain)
+        total_steps = chunk * n_chunks
         counts = [
             self.num_chains // ranks + (1 if r < self.num_chains % ranks else 0)
             for r in range(ranks)
@@ -4523,60 +4698,204 @@ class LaplaceOptimizer(Optimizer):
             init_params = {"v": starts}
             chain_method = "vectorized"
         self.info(
-            "NUTS: %d chains x %d draws on this rank, %d warm-up "
-            "steps each, max tree depth %d",
+            "NUTS: %d chains x %d draws on this rank (%d chunks of %d), %d "
+            "warm-up steps each, max tree depth %d",
             chains_here,
-            steps_per_chain,
+            total_steps,
+            n_chunks,
+            chunk,
             self.num_warmup,
             self.max_num_doublings,
+        )
+        # The run is one compiled call with no output of its own, so state the
+        # budget up front: at the trajectory cap this is the difference between
+        # minutes and hours.
+        self.info(
+            "NUTS: at the cap, %d warm-up + %d draws x %d leapfrogs = %d "
+            "trajectory steps per chain; about %dx fewer if trajectories turn "
+            "around in 8",
+            self.num_warmup,
+            total_steps,
+            2**self.max_num_doublings,
+            (self.num_warmup + total_steps) * 2**self.max_num_doublings,
+            max(1, 2**self.max_num_doublings // 8),
         )
         sampler = MCMC(
             NUTS(
                 model,
                 max_tree_depth=self.max_num_doublings,
                 dense_mass=bool(self.dense_mass_matrix),
+                target_accept_prob=self.nuts_target_accept,
+                find_heuristic_step_size=bool(self.nuts_find_step),
             ),
             num_warmup=self.num_warmup,
-            num_samples=steps_per_chain,
+            # NumPyro rejects zero samples, and the warm-up is run on its own so
+            # its metric can be reported before the draws start.
+            num_samples=1,
             num_chains=chains_here,
             chain_method=chain_method,
-            progress_bar=False,
+            # One bar, on rank 0, and only when the draws are one chunk: with
+            # several chunks the per-chunk log lines are the progress report,
+            # and interleaved carriage-return bars would be unreadable.
+            progress_bar=bool(
+                self.nuts_progress and rank == 0 and n_chunks == 1
+            ),
         )
         started = time.perf_counter()
-        sampler.run(
-            run_key,
-            init_params=init_params,
-            extra_fields=("diverging", "num_steps", "accept_prob"),
+        sampler.warmup(run_key, init_params=init_params)
+        warmup_elapsed = time.perf_counter() - started
+        warmup_state = sampler.last_state
+        metric = self._nuts_metric_summary(
+            getattr(warmup_state, "adapt_state", None),
+            chains_here,
+            dimension,
+            bool(self.dense_mass_matrix),
         )
-        samples = np.asarray(
-            jax.block_until_ready(
-                sampler.get_samples(group_by_chain=True)["v"]
-            )
-        )
-        # ``get_samples(group_by_chain=True)`` gains a singleton chain axis for
-        # ``chain_method='vectorized'`` with one chain; reshape to the contract
-        # every branch below expects.
-        samples = samples.reshape(chains_here, steps_per_chain, dimension)
-        extra = sampler.get_extra_fields(group_by_chain=True)
-        divergences = int(np.asarray(extra["diverging"]).sum())
-        accept = float(np.mean(np.asarray(extra["accept_prob"])))
-        integration = float(np.mean(np.asarray(extra["num_steps"])))
         self._nuts_parameters = {
-            "accept_prob": accept,
-            "integration_steps": integration,
             "max_num_doublings": self.max_num_doublings,
             "num_warmup": self.num_warmup,
             "num_chains": self.num_chains,
+            "num_draws_per_chain": total_steps,
+            "num_chunks": n_chunks,
+            "chunk_draws": chunk,
+            "stopped_early": False,
+            "target_accept_prob": self.nuts_target_accept,
+            **metric,
         }
-        self.info(
-            "NUTS: finished in %.0f s on this rank, mean acceptance "
-            "%.2f, mean %.0f integration steps per draw",
-            time.perf_counter() - started,
-            accept,
-            integration,
+        if rank == 0:
+            warmup_leapfrogs = float(
+                np.mean(np.asarray(warmup_state.num_steps, dtype=float))
+            )
+            self.info(
+                "NUTS: warm-up finished in %.0f s; last trajectory %.0f "
+                "leapfrogs, step size %.3g, inverse-mass condition %.2f",
+                warmup_elapsed,
+                warmup_leapfrogs,
+                metric.get("warmup_step_size", float("nan")),
+                metric.get("metric_condition", float("nan")),
+            )
+            if metric.get("metric_condition", 1.0) > 1e2:
+                self.warning(
+                    "NUTS: the warm-up inverse mass has condition number "
+                    "%.0f, far from the identity: the Laplace covariance "
+                    "does not describe the posterior and the trajectories "
+                    "will be long. A better mode (more starts) or a "
+                    "fractional-covariance correction is the fix, not a "
+                    "longer warm-up.",
+                    metric["metric_condition"],
+                )
+
+        sample_chunks: t.List[npt.NDArray[np.float64]] = []
+        divergence_chunks: t.List[npt.NDArray[np.float64]] = []
+        step_chunks: t.List[npt.NDArray[np.float64]] = []
+        accept_chunks: t.List[npt.NDArray[np.float64]] = []
+        stopped = False
+        for index in range(n_chunks):
+            if n_chunks > 1:
+                # Every chunk starts where the previous one stopped, with a new
+                # key: the chain continues, only the reporting boundary is new.
+                sampler.post_warmup_state = sampler.last_state
+            sampler.num_samples = chunk
+            chunk_started = time.perf_counter()
+            sampler.run(
+                jax.random.fold_in(run_key, index + 1),
+                extra_fields=("diverging", "num_steps", "accept_prob"),
+            )
+            samples = np.asarray(
+                jax.block_until_ready(
+                    sampler.get_samples(group_by_chain=True)["v"]
+                )
+            )
+            # ``get_samples(group_by_chain=True)`` gains a singleton chain axis
+            # for a single chain; reshape to the contract every branch expects.
+            samples = samples.reshape(chains_here, chunk, dimension)
+            extra = sampler.get_extra_fields(group_by_chain=True)
+            sample_chunks.append(samples)
+            divergence_chunks.append(np.asarray(extra["diverging"]))
+            step_chunks.append(np.asarray(extra["num_steps"]))
+            accept_chunks.append(np.asarray(extra["accept_prob"]))
+            elapsed = time.perf_counter() - chunk_started
+            draws_per_chain = chunk * (index + 1)
+            if rank == 0:
+                remaining = n_chunks - index - 1
+                self.info(
+                    "NUTS: chunk %d/%d, %d draws/chain, mean %.0f "
+                    "leapfrogs/draw, %d divergent, mean acceptance %.2f, "
+                    "%.0f s (%.0f s left at this rate)",
+                    index + 1,
+                    n_chunks,
+                    draws_per_chain,
+                    float(np.mean(step_chunks[-1])),
+                    int(np.sum(divergence_chunks[-1])),
+                    float(np.mean(accept_chunks[-1])),
+                    elapsed,
+                    elapsed * remaining,
+                )
+            if not self.nuts_early_stop or draws_per_chain < self.nuts_min_draws:
+                continue
+            # The collective is called by every rank at the same chunk, so the
+            # decision below is identical everywhere and the ranks leave the
+            # loop together.
+            _, diagnostics = self._nuts_pooled(
+                jnp.asarray(np.concatenate(sample_chunks, axis=1)),
+                map_j,
+                factor,
+                transform_of,
+                int(np.sum(divergence_chunks)),
+            )
+            if rank == 0:
+                self.info(
+                    "NUTS: chunk %d/%d convergence: max R-hat %.3f, min "
+                    "bulk ESS %.0f, %d divergent",
+                    index + 1,
+                    n_chunks,
+                    diagnostics["max_rhat"],
+                    diagnostics["min_ess_bulk"],
+                    diagnostics["divergences"],
+                )
+            if diagnostics["passed"]:
+                stopped = True
+                break
+        # A single chunk went through the same loop as several, so all the
+        # samples, divergences and integration lengths are here together.
+        v_chains = jnp.asarray(np.concatenate(sample_chunks, axis=1))
+        divergence_values = np.concatenate(divergence_chunks)
+        step_values = np.concatenate(step_chunks)
+        accept_values = np.concatenate(accept_chunks)
+        divergences = int(np.sum(divergence_values))
+        accept = float(np.mean(accept_values))
+        integration = float(np.mean(step_values))
+        draws_per_chain = int(v_chains.shape[1])
+        self._nuts_parameters.update(
+            {
+                "accept_prob": accept,
+                "integration_steps": integration,
+                "num_draws_per_chain": draws_per_chain,
+                "stopped_early": bool(stopped),
+            }
         )
+        if rank == 0:
+            self.info(
+                "NUTS: finished in %.0f s on this rank (%d of %d chunks, %d "
+                "draws/chain), mean acceptance %.2f, mean %.0f integration "
+                "steps per draw",
+                time.perf_counter() - started,
+                int(np.ceil(draws_per_chain / chunk)),
+                n_chunks,
+                draws_per_chain,
+                accept,
+                integration,
+            )
+        if rank == 0 and integration > 0.75 * 2**self.max_num_doublings:
+            self.warning(
+                "NUTS: mean trajectory %.0f leapfrogs is close to the %d cap; "
+                "raise max_num_doublings or fix the metric before trusting "
+                "the draws",
+                integration,
+                2**self.max_num_doublings,
+            )
         return self._nuts_finish(
-            jnp.asarray(samples),
+            v_chains,
             map_j,
             factor,
             transform_of,

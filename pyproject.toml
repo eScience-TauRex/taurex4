@@ -61,14 +61,18 @@ pyupgrade = { version = "^3.19.1", optional = true }
 numba = ">=0.61"
 # Required by the differentiability nuts sampler, which has no fallback.
 # numpyro brings jax with it, so the plugin is usable after `pip install .`.
-numpyro = ">=0.15"
+# 0.17 is the first release with the chunked API the run uses
+# (``MCMC.warmup`` and the settable ``post_warmup_state``).
+numpyro = ">=0.17"
+# The optimizer imports optax at module load, so it is required, not optional:
+# a plain `pip install .` has to be able to load the plugin.
+optax = ">=0.2.4"
 
 # Optional packages
 pybtex = { version = "^0.24.0", optional = true}
 pylightcurve = {version = "^4.0.1", optional = true}
 pymultinest = {version = "^2.12", optional = true}
 jax = {version = ">=0.4.30", optional = true}
-optax = {version = ">=0.2.4", optional = true}
 blackjax = {version = ">=1.7", optional = true}
 
 [tool.poetry.extras]
@@ -76,7 +80,7 @@ lint = ["black", "darglint", "flake8", "flake8-bandit", "flake8-bugbear", "flake
 test = ["coverage", "hypothesis", "pygments", "pytest"]
 biblio = ["pybtex"]
 multinest = ["pymultinest"]
-differentiable = ["jax", "optax", "blackjax"]
+differentiable = ["jax", "blackjax"]
 
 [tool.poetry.plugins."taurex.plugins"]
 differentiability = "taurex.differentiability"

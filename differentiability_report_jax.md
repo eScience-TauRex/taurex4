@@ -55,9 +55,12 @@ picks what happens next, all of it off that one fit:
   required dependency; there is no second NUTS implementation and no silent
   fallback. Its cost is
   `num_samples * leapfrogs_per_draw` gradients, so the Laplace covariance is what
-  keeps the trajectories short. The run logs the leapfrogs per draw: tens is a
-  healthy whitening, and a value near the `max_num_doublings` ceiling means the
-  metric is wrong, not that the posterior is hard.
+  keeps the trajectories short. The run logs the leapfrogs per draw and the
+  condition number of the adapted inverse mass: seven is a healthy whitening, a
+  value near the `max_num_doublings` ceiling means the metric is wrong, not that
+  the posterior is hard, and a condition number far from one says the same thing
+  about the warm-up. The draws are split into equal chunks that print progress
+  and can stop early once the pooled diagnostics pass.
 - `smc`: adaptive tempered sequential Monte Carlo. It draws a defensive
   mixture of a Student-t around the mode (Laplace covariance) and the prior,
   corrects the initial weights by the exact prior, and only tempers and runs
@@ -210,8 +213,9 @@ and 128 threads on one spectrum mostly contend, so the samplers are laid out as
 several MPI ranks per node (`JAX_MPI_RANKS`, default 4, each with a slice of the
 node's cores): SMC splits the particle axis and NUTS splits the chains
 (`num_chains` must be a multiple of `nodes * JAX_MPI_RANKS`, so every rank draws
-the same number of chains), while laplace only fits and broadcasts. Two nodes
-halve an SMC ladder or a NUTS run;
+the same number of chains; the default is exactly that multiple, one chain per
+rank, which is the cheapest NUTS layout), while laplace only fits and
+broadcasts. Two nodes halve an SMC ladder or a NUTS run;
 ``submit.sh`` raises ``smc`` and ``nuts`` to two nodes unless `JAX_MIN_NODES=1` is
 exported, while ``laplace`` keeps the nodes it is given. ``poetry.lock`` has no
 `numpyro`, `jax`, `optax` or `blackjax`: run `poetry lock` first.
@@ -227,8 +231,9 @@ time on rank 0 while the other seven ranks waited, and every rank used to
 evaluate the full profile bands before rank 0's copy was broadcast. Both are
 fixed. The bands are computed on the fitting rank only. The multi-start fit is
 now distributed: `run_starts` is a sequential `lax.map` over the starts, so four
-starts cost four times one start, and on the 2 x 128 layout each of the four
-ranks 0-3 fits one start while the other ranks join the gather. The results are
+starts cost four times one start, and on the 2 x 128 layout each rank fits one
+start when `n_starts` equals the rank count (the default), while every rank joins
+the gather. The results are
 merged with a plain concatenation (`_merge_start_shards`), and every rank builds
 the same arrays, so the SMC root owns the mixture and a NUTS rank owns its
 covariance without another broadcast. On the 50k run this turns the 418 s fit
@@ -253,15 +258,16 @@ look. Its error bars are only as good as the Gaussian, but with the clipped
 inverse Hessian their width is right for a correlated, well conditioned fit.
 
 `nuts` is the reference posterior *within one basin*: exact, equally weighted,
-and with the Laplace whitening it costs tens of gradients per draw. A chain that
-starts at one mode cannot cross to another one, so it is the wrong tool when the
-posterior is split between a cloudy and a clear solution: it will report one
-branch as if it were the whole posterior. NumPyro vectorises the chains, so its
-window adaptation adapts **every chain at once**; each chain also starts from its
-own jittered point in the whitened space, with one chain kept at the mode as a
-safe reference. All chains share one target while the shards adapt independently,
-so the split-chain diagnostics measure real disagreement rather than copies of
-one chain.
+and with the Laplace whitening it costs a handful of gradients per draw. A chain
+that starts at one mode cannot cross to another one, so it is the wrong tool
+when the posterior is split between a cloudy and a clear solution: it will
+report one branch as if it were the whole posterior. The cluster default is one
+chain per MPI rank; when a rank holds several, NumPyro vectorises them and the
+window adaptation adapts **every chain at once**. Each chain starts from its own
+jittered point in the whitened space, with one chain kept at the mode as a safe
+reference. All chains share one target while the shards adapt independently, so
+the split-chain diagnostics measure real disagreement rather than copies of one
+chain.
 
 The run reports the convergence diagnostics exojax's NUTS benchmark uses, computed
 in numpy so reading them does not depend on ArviZ: rank-normalised
@@ -277,18 +283,52 @@ ceiling, the metric is still wrong and the draws are truncated.
 `nuts` uses NumPyro's `MCMC(NUTS(chain_method="vectorized"))`: the model is an
 improper uniform in the whitened `v` plus `numpyro.factor` of the existing log
 density through `u = u_map + L v`, so no prior is applied twice and the target is
-exactly the optimiser's objective. NumPyro is a required dependency (it is in
-`pyproject.toml`, so `pip install .` brings it, and `submit.sh` refuses an `nuts`
-run that cannot import it with an unmissable banner). The optimiser also checks
-it when the input file is read, before the mode fit, and raises the same banner
-instead of spending minutes on a fit it cannot use; `laplace` and `smc` still
-work without it. `laplace` and `smc` do not import NumPyro at all.
+exactly the optimiser's objective. The warm-up is run on its own (`MCMC.warmup`)
+so its adapted step size and inverse mass can be reported, and the draws then
+resume from that state in equal chunks (`MCMC.post_warmup_state`). NumPyro is a
+required dependency (it is in `pyproject.toml`, so `pip install .` brings it, and
+`submit.sh` refuses an `nuts` run that cannot import it with an unmissable
+banner). The optimiser also checks it when the input file is read, before the
+mode fit, and raises the same banner instead of spending minutes on a fit it
+cannot use; `laplace` and `smc` still work without it. `laplace` and `smc` do not import NumPyro at all.
 
 The pilot runs on NumPyro too, so there is one NUTS implementation to trust; the
-numpy diagnostics stay independent of ArviZ. The pilot stays
-off (it doubled the sequential NUTS work before the real warm-up), and the dense
-mass matrix stays off because the Laplace whitening already removes the
-correlations.
+numpy diagnostics stay independent of ArviZ. The pilot stays off (it doubled the
+sequential NUTS work before the real warm-up).
+
+The first 50k NUTS run after the covariance fix was still unusable: it printed
+nothing for hours and was cancelled. The log explains both halves. NumPyro runs
+the whole warm-up and chain inside one compiled call, so there is no "draw 10 of
+187" line and a slow run cannot be told from a hung one. The run is now split
+into equal chunks after a visible warm-up: every chunk prints draws per chain,
+mean leapfrogs, divergences, acceptance and elapsed time, and the log states the
+warm-up step size and the condition number of the adapted inverse mass matrix.
+All chunks have one length, so the compiled scan is built once, and a chain that
+converges early stops instead of spending the full budget (`nuts_early_stop`,
+with the pooled R-hat / bulk ESS / divergence test from the diagnostics below at
+every boundary; every rank takes part in the same collective and stops together).
+
+A condition number far above one in that line is the actual diagnosis: it means
+the Laplace covariance does not describe the posterior and the warm-up had to
+undo a wrong metric, which is what makes trajectories long. The cost at the
+64-leapfrog cap is `(num_warmup + draws) x leapfrogs` gradient batches, so 487
+steps at the cap is about `487 x 64 ~ 31000` model gradients per rank, which is
+hours, while a trajectory that turns around in seven leapfrogs is ~20-30 minutes.
+On the 11-parameter fit the whitened problem turns around in about seven.
+
+An earlier run hit the cap because of the mode: NUTS used `n_starts = 1`, and
+that single start stalled at gradient 6.4, so the Hessian it whitened by was not
+the posterior curvature. `submit.sh` now defaults `n_starts` to the rank count,
+so every rank fits exactly one start: the wall time is still one start (the
+starts were already distributed one per rank, and with four starts half the
+ranks sat idle in the gather), and the best-converged of eight starts is chosen
+instead of the best of four. `dense_mass_matrix` is also on by default: the
+diagonal metric can only rescale each whitened coordinate, while a full 11 x 11
+mass matrix measures and removes whatever correlation the Laplace covariance got
+wrong. It is cheap at this dimension and is the safety net for an imperfect
+whitening. `nuts_target_accept` (0.8) and `nuts_find_step` are passed through to
+NumPyro, so the step size the warm-up starts from and the acceptance it aims for
+are tunable without a code change.
 
 `smc` is the reference posterior when it is not a Gaussian, and the only
 sampler that returns `log Z`. A stage costs
@@ -302,17 +342,17 @@ ladder entirely, while a prior ladder pays many more stages for the same
 posterior. The mixture weights are the posterior heights, floored at a fraction
 of an equal share, so a basin the fit did not fully converge on still receives
 particles; the floor changes only the proposal and SMC reweights against the
-true target. The mode search runs 4 starts for 200 steps: cutting it to 80
-left the mode at the gradient clip with a proposal the importance weights
-rejected (ESS 1/1024), and the first 80 steps are the cheap ones. The starts are
-independent, so on the 2 x 128 layout they are fitted one per rank and merged
-(see *Cost and parallelism*); the wall time of the fit is then one start, not
-four. A start whose
-gradient is still at the clip is a kink, not a mode, and is no longer allowed to
-win the best-start selection over a converged one. On a prior start the HMC
-metric is the spread of the prior draws rather than the Laplace at the mode, and
-every stage updates it from the moved particles, blended with the uniform
-weights so a collapsed stage cannot freeze it to a point.
+true target. The mode search runs one start per rank for 200 steps (eight on
+the usual layout): cutting it to 80 left the mode at the gradient clip with a
+proposal the importance weights rejected (ESS 1/1024), and the first 80 steps
+are the cheap ones. The starts are independent, so on the 2 x 128 layout they
+are fitted one per rank and merged (see *Cost and parallelism*); the wall time
+of the fit is then one start, not eight. A start whose gradient is still at the
+clip is a kink, not a mode, and is no longer allowed to win the best-start
+selection over a converged one. On a prior start the HMC metric is the spread of
+the prior draws rather than the Laplace at the mode, and every stage updates it
+from the moved particles, blended with the uniform weights so a collapsed stage
+cannot freeze it to a point.
 
 The step size of that kernel is adapted multiplicatively, with a bounded gain,
 not with Stan's dual averaging. Dual averaging is designed for hundreds of
@@ -335,13 +375,16 @@ gradient was much cheaper than a NUTS trajectory; both are gone rather than
 left as weaker duplicates.
 
 `submit.sh` encodes that: `./submit.sh 2 128 50 jax smc` runs 1024 particles
-from a 4-start mixture of up to 4 modes with a 4-leapfrog HMC kernel over 4
-ranks per node, and `... jax nuts` runs 3000 draws over 16 chains (two per rank
-on eight ranks) with a 300-step warm-up without a dense mass matrix or a pilot.
-The 800-draw default of earlier revisions gave 50 draws per chain, which cannot
-reach the bulk ESS of 400 the convergence report requires; the extra draws cost
-far less than the unconverged run they replace, because a usable metric keeps
-the trajectories to a few leapfrogs.
+from a mixture of up to 4 of the 8 starts with a 4-leapfrog HMC kernel over 4
+ranks per node, and `... jax nuts` runs 2000 draws over one chain per rank (8
+chains on eight ranks) with a 250-step warm-up, a dense mass matrix, 32-draw
+chunks and the early stop on. One chain per rank is the cheapest NUTS layout:
+a rank can vectorise several chains in one compiled batch, but the batch is not
+free in wall time, and the draws-per-chain cost is the same either way, so extra
+chains only add warm-up work. The 800-draw default of earlier revisions gave 50
+draws per chain, which cannot reach the bulk ESS of 400 the convergence report
+requires; the current budget can, and the early stop means a converged run does
+not pay for the rest of it.
 
 Two parameterisation aids sit under the samplers. `mode = auto` picks a log
 prior when a parameter's bounds are both positive and span more than two

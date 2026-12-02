@@ -761,6 +761,49 @@ def test_merge_start_shards_rejects_an_empty_gather():
         _merge_start_shards([_empty_start_shard()], 2)
 
 
+def test_nuts_chunked_run_resumes_the_chain(taurex_model, observation):
+    """Chunking continues one chain and reports at every boundary.
+
+    The draws are split into equal chunks that resume from the previous final
+    state, and with ``nuts_early_stop`` the pooled diagnostics are computed at
+    each boundary (the ESS test cannot pass this early, so every chunk runs and
+    the total is the requested one).
+    """
+    optimizer = LaplaceOptimizer(
+        num_samples=40,
+        max_iterations=100,
+        sampler="nuts",
+        num_warmup=40,
+        num_chains=2,
+        nuts_chunk=5,
+        nuts_early_stop="1",
+        nuts_min_draws=5,
+        nuts_find_step="1",
+        nuts_target_accept=0.75,
+    )
+    optimizer.set_model(taurex_model)
+    optimizer.set_observed(observation)
+    optimizer.enable_fit("planet_radius")
+
+    truth = np.array([1.07])
+    optimizer.update_model(truth)
+    atmosphere = Atmosphere(
+        taurex_model, observation, fit_params=optimizer.fitting_parameters
+    )
+    clean = np.asarray(atmosphere.spectrum(jnp.asarray(truth, dtype=jnp.float64)))
+    generator = np.random.default_rng(3)
+    observation._obs_spectrum[:, 1] = clean + generator.normal(0.0, 1e-4, clean.shape)
+    optimizer.update_model(truth)
+    optimizer.compute_fit()
+
+    samples = optimizer.get_samples(0)
+    assert samples.shape == (40, 1)
+    assert np.all(np.isfinite(samples))
+    assert optimizer.nuts_parameters["num_chunks"] == 4
+    assert optimizer.nuts_parameters["chunk_draws"] == 5
+    assert optimizer.nuts_parameters["stopped_early"] is False
+
+
 def test_nuts_whitens_a_flat_direction_with_the_prior(taurex_model, observation):
     """A coordinate the data barely constrains is given the prior scale.
 
@@ -1509,4 +1552,81 @@ def test_laplace_does_not_need_numpyro(monkeypatch):
     monkeypatch.setitem(sys.modules, "numpyro", None)
     for sampler in ("laplace", "smc"):
         LaplaceOptimizer(sampler=sampler)
+
+
+def test_nuts_progress_option_is_parsed():
+    """The input file's 0/1 switch is read as a boolean, not a truthy string."""
+    assert LaplaceOptimizer(nuts_progress="1").nuts_progress is True
+    assert LaplaceOptimizer(nuts_progress="0").nuts_progress is False
+
+
+def test_nuts_plan_keeps_chunks_equal_and_short_chains_whole():
+    """Every chunk has one length, so the compiled scan is built once."""
+    optimizer = LaplaceOptimizer(nuts_chunk=0)
+    # A short chain is a single call: the unit tests and small fits want the
+    # exact number of draws.
+    assert optimizer._nuts_plan(50) == (50, 1)
+    chunk, count = optimizer._nuts_plan(250)
+    assert chunk > 1
+    assert count == -(-250 // chunk)
+    assert 250 <= chunk * count < 250 + count
+    # An explicit length is used as given, padded just enough to divide.
+    optimizer = LaplaceOptimizer(nuts_chunk=10)
+    assert optimizer._nuts_plan(25) == (9, 3)
+
+
+def test_nuts_numpyro_options_are_parsed():
+    """The NumPyro NUTS knobs reach the optimizer attributes."""
+    optimizer = LaplaceOptimizer(
+        sampler="nuts",
+        nuts_target_accept=0.7,
+        nuts_find_step="1",
+        nuts_chunk=8,
+        nuts_early_stop="1",
+        nuts_min_draws=12,
+    )
+    assert optimizer.nuts_target_accept == pytest.approx(0.7)
+    assert optimizer.nuts_find_step is True
+    assert optimizer.nuts_chunk == 8
+    assert optimizer.nuts_early_stop is True
+    assert optimizer.nuts_min_draws == 12
+    with pytest.raises(ValueError, match="nuts_target_accept"):
+        LaplaceOptimizer(nuts_target_accept=1.0)
+
+
+def test_nuts_metric_summary_reports_the_warmup_metric():
+    """A metric far from the identity is what makes the trajectories long."""
+    from types import SimpleNamespace
+
+    identity = np.eye(3)[None, ...]
+    adapt = SimpleNamespace(
+        step_size=np.array([0.5, 0.7]), inverse_mass_matrix={("v",): identity}
+    )
+    summary = LaplaceOptimizer._nuts_metric_summary(adapt, 1, 3, True)
+    assert summary["warmup_step_size"] == pytest.approx(0.6)
+    assert summary["metric_condition"] == pytest.approx(1.0)
+    stretched = identity.copy()
+    stretched[0, 0, 0] = 1e3
+    summary = LaplaceOptimizer._nuts_metric_summary(
+        SimpleNamespace(
+            step_size=np.array([0.5]),
+            inverse_mass_matrix={("v",): stretched},
+        ),
+        1,
+        3,
+        True,
+    )
+    assert summary["metric_condition"] == pytest.approx(1e3)
+    # A diagonal metric is a batch of vectors, and its condition is the ratio
+    # within each chain, not the ratio of the vector to itself.
+    summary = LaplaceOptimizer._nuts_metric_summary(
+        SimpleNamespace(
+            step_size=np.array([0.5]),
+            inverse_mass_matrix={("v",): np.array([[1.0, 1.0, 1e2]])},
+        ),
+        1,
+        3,
+        False,
+    )
+    assert summary["metric_condition"] == pytest.approx(1e2)
 

@@ -32,16 +32,40 @@
 #
 # Environment overrides:
 #   JAX_MIN_NODES=2         minimum nodes for a jax sampler
-#   JAX_NUM_SAMPLES=3000    nuts draws in total, num_samples/num_chains per
-#                           chain; 800 gave 50 per chain, too few to reach the
-#                           ESS 400 the convergence report needs
-#   JAX_NUM_CHAINS=16       nuts chains; must be a multiple of the total ranks
-#   JAX_NUM_WARMUP=300      nuts warm-up steps per chain; all chains on a rank
-#                           are adapted together (the Laplace whitening already
-#                           sets the geometry, so 300 is enough to refine it)
+#   JAX_NUM_SAMPLES=2000    nuts draws in total, num_samples/num_chains per
+#                           chain. 3000 was the old budget; at ~7 leapfrogs per
+#                           draw a pooled ESS of 400 is reached well before it,
+#                           and nuts_early_stop stops the run there anyway
+#   JAX_NUM_CHAINS=<ranks>  nuts chains, defaulting to one per MPI rank. A
+#                           rank runs its chains in one vectorised batch, but
+#                           the batch is not free in wall time, so the cheapest
+#                           layout is one chain per rank: same draws, no batch
+#                           overhead, every rank busy
+#   JAX_NUM_WARMUP=250      nuts warm-up steps per chain. The Laplace
+#                           whitening already sets the geometry; the warm-up
+#                           only refines the step size and dense mass matrix
 #   JAX_MAX_NUM_DOUBLINGS=6 nuts trajectory cap, at most 2**6 leapfrogs
-#   JAX_DENSE_MASS=0        nuts: adapt a dense mass matrix (redundant after the
-#                           Laplace whitening and slow to adapt)
+#   JAX_DENSE_MASS=1        nuts: adapt a dense mass matrix. The diagonal form
+#                           cannot undo a Laplace covariance that got the
+#                           correlations wrong; with 11 parameters the dense
+#                           adaptation is cheap and is the safety net for an
+#                           imperfect whitening
+#   JAX_NUTS_PROGRESS=0     nuts: NumPyro's progress bar. It is off because the
+#                           draws are chunked: the log already prints one line
+#                           per chunk, and interleaved bars would be unreadable
+#   JAX_NUTS_CHUNK=32       nuts draws per chunk. Equal chunks reuse one
+#                           compiled scan and print draws, leapfrogs,
+#                           divergences and ETA as the run goes
+#   JAX_NUTS_EARLY_STOP=1   nuts: stop drawing as soon as the pooled R-hat,
+#                           bulk ESS and divergences pass at a chunk boundary
+#   JAX_NUTS_MIN_DRAWS=100  nuts draws per chain before the early stop may fire
+#   JAX_NUTS_TARGET_ACCEPT=0.8  nuts acceptance rate the warm-up aims for
+#   JAX_NUTS_FIND_STEP=1    nuts: let NumPyro choose its initial step size with
+#                           its heuristic instead of starting at one
+#   JAX_N_STARTS=<ranks>    mode-search starts, defaulting to one per MPI rank.
+#                           The starts are fitted one per rank, so this is one
+#                           start's wall time; smc keeps the distinct basins as
+#                           its mixture and nuts uses the best one
 #   JAX_SMC_FIT=lbfgs       smc mode search: lbfgs or adam
 #   JAX_SMC_FIT_ITERATIONS=200  smc mode-search steps; the mode seeds the
 #                           proposal, and 80 steps left it at the gradient
@@ -54,10 +78,6 @@
 #   JAX_SMC_BATCH_SIZE=16   smc particles per vmapped batch; the measured memory
 #                           (11.7 GB/rank at 8) leaves room for twice the batch
 #                           and the extra independent work fills more cores
-#   JAX_N_STARTS=4          mode-search starts; smc uses them for its mixture.
-#                           On the usual 2x128 layout there are four ranks and
-#                           four starts, so each rank fits one (wall time of a
-#                           single start, not four)
 #   JAX_START_SCALE=1.0     spread of those starts in unconstrained space
 #   JAX_SMC_MODES=4         distinct modes kept in the smc proposal
 #   JAX_SMC_MODE_MERGE=0.5  distance below which two starts are one mode
@@ -69,10 +89,6 @@
 #   JAX_PRIOR_DOMINATED_SIGMA=3  sampler: data/prior error ratio above which a
 #                           flat direction is whitened with the prior scale
 #   JAX_CACHE_DIR=$PWD/.jax_cache   exported as JAX_COMPILATION_CACHE_DIR
-#   JAX_SMC_WARM_CACHE=0    1 lets rank 0 warm the compile cache before the
-#                           others; off by default because a CPU executable
-#                           often fails to serialise, which then costs two
-#                           compiles instead of one
 #   LIGHT=1 EXCLUSIVE=1 PARTITION=rome TIME=04:00:00 SCRIPT_DIR=/tmp/taurex_submit
 
 usage() {
@@ -124,17 +140,23 @@ if [ "$SOLVER" = jax ] && [ "$JAX_SAMPLER" != laplace ]; then
 fi
 
 # ---------------- sampler budget ----------------
-JAX_NUM_SAMPLES=${JAX_NUM_SAMPLES:-3000}
-JAX_NUM_CHAINS=${JAX_NUM_CHAINS:-16}
-JAX_NUM_WARMUP=${JAX_NUM_WARMUP:-300}
+JAX_NUM_SAMPLES=${JAX_NUM_SAMPLES:-2000}
+JAX_NUM_CHAINS=${JAX_NUM_CHAINS:-}
+JAX_NUM_WARMUP=${JAX_NUM_WARMUP:-250}
 JAX_MAX_NUM_DOUBLINGS=${JAX_MAX_NUM_DOUBLINGS:-6}
-JAX_DENSE_MASS=${JAX_DENSE_MASS:-0}
+JAX_DENSE_MASS=${JAX_DENSE_MASS:-1}
+JAX_NUTS_PROGRESS=${JAX_NUTS_PROGRESS:-0}
+JAX_NUTS_CHUNK=${JAX_NUTS_CHUNK:-32}
+JAX_NUTS_EARLY_STOP=${JAX_NUTS_EARLY_STOP:-1}
+JAX_NUTS_MIN_DRAWS=${JAX_NUTS_MIN_DRAWS:-100}
+JAX_NUTS_TARGET_ACCEPT=${JAX_NUTS_TARGET_ACCEPT:-0.8}
+JAX_NUTS_FIND_STEP=${JAX_NUTS_FIND_STEP:-1}
 JAX_SMC_FIT=${JAX_SMC_FIT:-lbfgs}
 JAX_SMC_FIT_ITERATIONS=${JAX_SMC_FIT_ITERATIONS:-200}
 JAX_NUM_PARTICLES=${JAX_NUM_PARTICLES:-1024}
 JAX_SMC_HMC_STEPS=${JAX_SMC_HMC_STEPS:-4}
 JAX_SMC_MAX_STEPS=${JAX_SMC_MAX_STEPS:-20}
-JAX_N_STARTS=${JAX_N_STARTS:-4}
+JAX_N_STARTS=${JAX_N_STARTS:-}
 JAX_START_SCALE=${JAX_START_SCALE:-1.0}
 JAX_SMC_MODES=${JAX_SMC_MODES:-4}
 JAX_SMC_MODE_MERGE=${JAX_SMC_MODE_MERGE:-0.5}
@@ -171,8 +193,11 @@ fi
 
 # Every rank samples chains_here = num_chains/total_ranks, so the chains must
 # divide over all ranks: a remainder would give some ranks an empty (or larger)
-# shard, and the pooled diagnostics assume every chain was drawn.
+# shard, and the pooled diagnostics assume every chain was drawn. One chain per
+# rank is the cheapest layout, so both defaults follow the rank count.
 JAX_TOTAL_RANKS=$((NODES * JAX_MPI_RANKS))
+JAX_NUM_CHAINS=${JAX_NUM_CHAINS:-$JAX_TOTAL_RANKS}
+JAX_N_STARTS=${JAX_N_STARTS:-$JAX_TOTAL_RANKS}
 if [ "$SOLVER" = jax ] && [ "$JAX_SAMPLER" = nuts ] \
     && [ $((JAX_NUM_CHAINS % JAX_TOTAL_RANKS)) -ne 0 ]; then
     echo "nuts needs num_chains (${JAX_NUM_CHAINS}) to be a multiple of" \
@@ -198,11 +223,24 @@ gradient_tolerance = ${JAX_GRAD_TOL}
 prior_dominated_sigma = ${JAX_PRIOR_DOMINATED_SIGMA}"
     case "$JAX_SAMPLER" in
         nuts)
+            # The mode seeds the whitening, so it has to be a real mode: with a
+            # single start this fit stalled at gradient 6.4 and the Hessian
+            # built from it left NUTS hitting the 64-leapfrog cap. The starts
+            # are fitted one per rank, so n_starts equal to the rank count is
+            # still one start's wall time; the best-converged one is chosen.
             JAX_BLOCK="${JAX_BLOCK}
 num_chains = ${JAX_NUM_CHAINS}
 num_warmup = ${JAX_NUM_WARMUP}
 max_num_doublings = ${JAX_MAX_NUM_DOUBLINGS}
 dense_mass_matrix = ${JAX_DENSE_MASS}
+nuts_progress = ${JAX_NUTS_PROGRESS}
+nuts_target_accept = ${JAX_NUTS_TARGET_ACCEPT}
+nuts_find_step = ${JAX_NUTS_FIND_STEP}
+nuts_chunk = ${JAX_NUTS_CHUNK}
+nuts_early_stop = ${JAX_NUTS_EARLY_STOP}
+nuts_min_draws = ${JAX_NUTS_MIN_DRAWS}
+n_starts = ${JAX_N_STARTS}
+start_scale = ${JAX_START_SCALE}
 pilot_warmup = ${JAX_PILOT_WARMUP}
 pilot_samples = ${JAX_PILOT_SAMPLES}
 pilot_blend = ${JAX_PILOT_BLEND}" ;;
@@ -421,7 +459,7 @@ if [ "$SOLVER" = jax ]; then
     case "$JAX_SAMPLER" in
         smc) echo "smc      : ${JAX_NUM_PARTICLES} particles, ${JAX_SMC_HMC_STEPS} leapfrogs, batch ${JAX_SMC_BATCH_SIZE}, ${JAX_N_STARTS}-start mixture of up to ${JAX_SMC_MODES} modes" ;;
         laplace) echo "draws    : ${JAX_NUM_SAMPLES} from the Laplace Gaussian" ;;
-        *) echo "draws    : ${JAX_NUM_SAMPLES} over ${JAX_NUM_CHAINS} chains" ;;
+        nuts) echo "nuts     : ${JAX_NUM_SAMPLES} draws over ${JAX_NUM_CHAINS} chains, ${JAX_NUM_WARMUP} warm-up, ${JAX_NUTS_CHUNK}/chunk, early stop $([ "$JAX_NUTS_EARLY_STOP" = 1 ] && echo on || echo off)" ;;
     esac
 fi
 echo "layout   : $LAYOUT_DESC"
