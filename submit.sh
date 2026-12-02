@@ -54,7 +54,10 @@
 #   JAX_SMC_BATCH_SIZE=16   smc particles per vmapped batch; the measured memory
 #                           (11.7 GB/rank at 8) leaves room for twice the batch
 #                           and the extra independent work fills more cores
-#   JAX_N_STARTS=4          mode-search starts; smc uses them for its mixture
+#   JAX_N_STARTS=4          mode-search starts; smc uses them for its mixture.
+#                           On the usual 2x128 layout there are four ranks and
+#                           four starts, so each rank fits one (wall time of a
+#                           single start, not four)
 #   JAX_START_SCALE=1.0     spread of those starts in unconstrained space
 #   JAX_SMC_MODES=4         distinct modes kept in the smc proposal
 #   JAX_SMC_MODE_MERGE=0.5  distance below which two starts are one mode

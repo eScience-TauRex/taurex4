@@ -199,8 +199,10 @@ One 6-core CPU, 80 layers, 4395 native points, 488 bins: forward 3.7 ms against
 59.7 ms for numpy, gradient 24 ms, compile 6.2-7.0 s per `compute_fit` (half of a
 fit; `JAX_COMPILATION_CACHE_DIR` persists it), retrieval 13-16 s, peak RSS
 0.81 GB against 3.45 GB, native spectrum within `2.8e-16` relative of numpy.
-Under MPI the mode fit runs on the root rank and is broadcast, because the
-quasi-Newton chain is sequential. The cluster runs that motivated this measured
+Under MPI each quasi-Newton chain is sequential, but the multi-start chains are
+independent: they run one per rank and are merged, so the fit costs one start
+rather than `n_starts`, and `laplace` still fits on the root rank and
+broadcasts. The cluster runs that motivated this measured
 where the time actually goes: on a run whose node averaged `load1` of 10-19, a
 single JAX process used less than a sixth of the 128 cores, and the node sat
 idle. A single process does not parallelise a single model past a few threads,
@@ -220,11 +222,19 @@ ranks held 11.7 GB resident (the fourth, which runs the four-start mode fit,
 14.6 GB), of which only the particle batch is controllable, and `load1` peaked
 at 70 of 128 cores. So the batch of 8 was leaving cores idle, not protecting
 memory: it is now 16, which is ~4.3 GB of batch per rank and ~17 GB per node.
-The two other findings from the same profile: the mode fit costs 34% of the wall
-time on rank 0 while the other seven ranks wait, and every rank used to evaluate
-the full profile bands before rank 0's copy was broadcast. The second is fixed
-(the bands are computed on the fitting rank only); the first is the next
-target, since the four L-BFGS starts could be split over four ranks. The ladder
+The two other findings from the same profile: the mode fit cost 34% of the wall
+time on rank 0 while the other seven ranks waited, and every rank used to
+evaluate the full profile bands before rank 0's copy was broadcast. Both are
+fixed. The bands are computed on the fitting rank only. The multi-start fit is
+now distributed: `run_starts` is a sequential `lax.map` over the starts, so four
+starts cost four times one start, and on the 2 x 128 layout each of the four
+ranks 0-3 fits one start while the other ranks join the gather. The results are
+merged with a plain concatenation (`_merge_start_shards`), and every rank builds
+the same arrays, so the SMC root owns the mixture and a NUTS rank owns its
+covariance without another broadcast. On the 50k run this turns the 418 s fit
+into roughly one start's worth, ~110-150 s. The Adam polish for stalled starts
+still runs on the root rank; it is the remaining serial tail of the fit. The
+ladder
 itself is compute-bound and uniform at ~98 s per stage, 1/6 of which is the
 extra likelihood sweep that re-evaluates the moved particles to choose the next
 tempering increment; recovering the final log density from the HMC state would
@@ -294,7 +304,10 @@ of an equal share, so a basin the fit did not fully converge on still receives
 particles; the floor changes only the proposal and SMC reweights against the
 true target. The mode search runs 4 starts for 200 steps: cutting it to 80
 left the mode at the gradient clip with a proposal the importance weights
-rejected (ESS 1/1024), and the first 80 steps are the cheap ones. A start whose
+rejected (ESS 1/1024), and the first 80 steps are the cheap ones. The starts are
+independent, so on the 2 x 128 layout they are fitted one per rank and merged
+(see *Cost and parallelism*); the wall time of the fit is then one start, not
+four. A start whose
 gradient is still at the clip is a kink, not a mode, and is no longer allowed to
 win the best-start selection over a converged one. On a prior start the HMC
 metric is the spread of the prior draws rather than the Laplace at the mode, and

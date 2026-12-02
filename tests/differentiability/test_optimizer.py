@@ -693,6 +693,74 @@ def test_smc_step_update_is_bounded_and_does_not_collapse():
     assert _smc_step_update(0.4, float("nan")) == pytest.approx(0.4)
 
 
+def _synthetic_start_shard(index, dimension=2):
+    """One rank's multi-start fit result for start ``index``."""
+    return (
+        np.array([index]),
+        np.array([[float(index), float(index) + 1.0]]),
+        {"a": np.array([[float(index)]]), "b": np.array([float(index)])},
+        np.array([0.1 * index]),
+        np.array([100 + index]),
+        np.array([index]),
+        np.array([-10.0 - index]),
+    )
+
+
+def _empty_start_shard(dimension=2):
+    return (
+        np.empty(0, dtype=int),
+        np.empty((0, dimension)),
+        None,
+        np.empty(0),
+        np.empty(0, dtype=int),
+        np.empty(0, dtype=int),
+        np.empty(0),
+    )
+
+
+def test_merge_start_shards_combines_ranks_in_start_order():
+    """The per-rank starts are concatenated, and empty ranks are skipped."""
+    from taurex.differentiability.optimizer import _merge_start_shards
+
+    maps, states, norms, steps, trials, scores = _merge_start_shards(
+        [_synthetic_start_shard(0), _empty_start_shard(), _synthetic_start_shard(1)],
+        2,
+    )
+    np.testing.assert_allclose(maps, [[0.0, 1.0], [1.0, 2.0]])
+    np.testing.assert_allclose(norms, [0.0, 0.1])
+    np.testing.assert_allclose(steps, [100, 101])
+    np.testing.assert_allclose(trials, [0, 1])
+    np.testing.assert_allclose(scores, [-10.0, -11.0])
+    assert states["a"].shape == (2, 1)
+    assert states["b"].shape == (2,)
+
+
+def test_merge_start_shards_without_states():
+    """An Adams fit has no L-BFGS state to merge."""
+    from taurex.differentiability.optimizer import _merge_start_shards
+
+    shard = (
+        np.array([0]),
+        np.zeros((1, 2)),
+        None,
+        np.array([1.0]),
+        np.array([1]),
+        np.array([0]),
+        np.array([0.0]),
+    )
+    maps, states, *_ = _merge_start_shards([shard], 2)
+    assert maps.shape == (1, 2)
+    assert states is None
+
+
+def test_merge_start_shards_rejects_an_empty_gather():
+    """Every start missing is a bug, not a fit with nothing to combine."""
+    from taurex.differentiability.optimizer import _merge_start_shards
+
+    with pytest.raises(RuntimeError, match="no starts"):
+        _merge_start_shards([_empty_start_shard()], 2)
+
+
 def test_nuts_whitens_a_flat_direction_with_the_prior(taurex_model, observation):
     """A coordinate the data barely constrains is given the prior scale.
 

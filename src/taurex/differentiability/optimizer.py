@@ -318,6 +318,71 @@ def _smc_step_update(
     return float(np.clip(updated, _SMC_MIN_STEP, _SMC_MAX_STEP))
 
 
+def _merge_start_shards(
+    shards: t.Sequence[t.Tuple], dimension: int
+) -> t.Tuple[t.Any, t.Any, t.Any, t.Any, t.Any, t.Any]:
+    """Combine the per-rank multi-start fit shards into global arrays.
+
+    Each shard is ``(indices, maps, states, gradient_norms, steps, trials,
+    scores)`` for the starts that rank fitted, in increasing index order; an
+    inactive rank sends an empty shard. The arrays are concatenated in rank
+    order, and every rank builds the same result, which is what lets the SMC
+    root rank own the mixture and every NUTS rank its covariance without
+    another broadcast. The start order downstream is irrelevant (the mixture
+    sorts by score and the best start is chosen by ``argmin``), so the shards
+    are not re-indexed.
+
+    Parameters
+    ----------
+    shards:
+        One tuple per rank, as produced by the fit
+
+    dimension:
+        Number of fitted parameters, used to validate the maps
+
+    Returns
+    -------
+    :obj:`tuple`
+        ``maps, states, gradient_norms, steps, trials, scores`` for every start
+
+    """
+    used = [shard for shard in shards if np.asarray(shard[0]).size > 0]
+    if not used:
+        raise RuntimeError(
+            "the multi-start fit produced no starts on any rank"
+        )
+    maps = np.concatenate(
+        [np.asarray(shard[1], dtype=float) for shard in used], axis=0
+    )
+    if maps.shape[1] != dimension:
+        raise ValueError(
+            f"merged start maps have {maps.shape[1]} columns, expected "
+            f"{dimension}"
+        )
+    gradient_norms = np.concatenate(
+        [np.asarray(shard[3], dtype=float) for shard in used]
+    )
+    steps = np.concatenate(
+        [np.asarray(shard[4], dtype=np.int64) for shard in used]
+    )
+    trials = np.concatenate(
+        [np.asarray(shard[5], dtype=np.int64) for shard in used]
+    )
+    scores = np.concatenate(
+        [np.asarray(shard[6], dtype=float) for shard in used]
+    )
+    if used[0][2] is None:
+        states = None
+    else:
+        states = jax.tree.map(
+            lambda *leaves: jnp.concatenate(
+                [jnp.asarray(leaf) for leaf in leaves], axis=0
+            ),
+            *[shard[2] for shard in used],
+        )
+    return maps, states, gradient_norms, steps, trials, scores
+
+
 _NUTS_MAX_RHAT = 1.01
 """Strict upper limit for the rank-normalised split R-hat."""
 
@@ -1503,8 +1568,10 @@ class LaplaceOptimizer(Optimizer):
         size = nprocs()
         # SMC is the one sampler that shards: a particle's likelihood and
         # gradient are independent of every other particle, so the expensive
-        # part of a stage can run on different MPI ranks. The mode fit stays
-        # on rank 0 because the L-BFGS chain is sequential.
+        # part of a stage can run on different MPI ranks. Each L-BFGS chain is
+        # sequential, but the multi-start chains are independent, so each rank
+        # fits one start and the results are combined (see ``distributed_starts``
+        # below).
         mpi_smc = self.sampler == "smc" and size > 1
         mpi_nuts = self.sampler == "nuts" and size > 1
         if mpi_nuts and self.num_chains < size:
@@ -1533,14 +1600,16 @@ class LaplaceOptimizer(Optimizer):
             )
         elif mpi_smc:
             self.info(
-                "SMC: %d MPI ranks share the particle axis; the mode fit runs "
-                "on rank 0 and is broadcast",
+                "SMC: %d MPI ranks share the particle axis; the mode fit is "
+                "distributed over the ranks when there is more than one "
+                "start, and the mixture is built on rank 0",
                 size,
             )
         elif mpi_nuts:
             self.info(
                 "NUTS: chains are split over %d MPI ranks, each with its "
-                "node's cores; every rank fits the same mode in parallel",
+                "node's cores; the mode fit is distributed the same way when "
+                "there is more than one start",
                 size,
             )
 
@@ -1986,6 +2055,88 @@ class LaplaceOptimizer(Optimizer):
             device=self.device,
         )
 
+        # ``solve`` runs the starts one after another, so a four-start fit is
+        # four times the wall time of one start. On the cluster layout every
+        # rank already owns a slice of the nodes, so each rank fits one start
+        # and the results are combined: four starts on four ranks cost one
+        # start, not four. The merge is a plain concatenation in rank order and
+        # every rank builds the same global arrays, so the NUTS ranks (which
+        # all fit) and the SMC root rank (which owns the mixture) agree without
+        # another broadcast. With n_starts == 1 the old path is unchanged.
+        distributed_starts = (
+            size > 1
+            and self.n_starts > 1
+            and self.smc_fit != "none"
+            and (mpi_smc or mpi_nuts)
+        )
+        distributed_fit_time = 0.0
+        if distributed_starts:
+            from mpi4py import MPI
+
+            comm = MPI.COMM_WORLD
+            # Start i goes to rank i modulo the rank count, in increasing
+            # order on each rank. With four starts on eight ranks the last four
+            # ranks contribute nothing but still join the gather.
+            my_starts = np.flatnonzero(
+                np.arange(self.n_starts) % size == rank
+            )
+            shard_started = time.perf_counter()
+            if my_starts.size:
+                (
+                    shard_maps,
+                    shard_states,
+                    shard_norms,
+                    shard_steps,
+                    shard_trials,
+                    shard_scores,
+                ) = jax.block_until_ready(
+                    solve(starts[jnp.asarray(my_starts)])
+                )
+                payload = (
+                    my_starts,
+                    np.asarray(shard_maps, dtype=float),
+                    None
+                    if shard_states is None
+                    else jax.tree.map(np.asarray, shard_states),
+                    np.asarray(shard_norms, dtype=float),
+                    np.asarray(shard_steps, dtype=np.int64),
+                    np.asarray(shard_trials, dtype=np.int64),
+                    np.asarray(shard_scores, dtype=float),
+                )
+            else:
+                payload = (
+                    my_starts,
+                    np.empty((0, u.shape[0]), dtype=float),
+                    None,
+                    np.empty(0, dtype=float),
+                    np.empty(0, dtype=np.int64),
+                    np.empty(0, dtype=np.int64),
+                    np.empty(0, dtype=float),
+                )
+            shards = comm.allgather(payload)
+            # The gather is what waits for the slowest start, so the wall time
+            # of the distributed fit is measured after it.
+            distributed_fit_time = time.perf_counter() - shard_started
+            (
+                distributed_maps,
+                distributed_states,
+                distributed_norms,
+                distributed_steps,
+                distributed_trials,
+                distributed_scores,
+            ) = _merge_start_shards(shards, u.shape[0])
+            if rank == 0:
+                self.info(
+                    "Mode fit: the %d starts are split over %d rank(s); each "
+                    "rank fits one and the results are combined",
+                    self.n_starts,
+                    sum(
+                        1
+                        for shard in shards
+                        if np.asarray(shard[0]).size > 0
+                    ),
+                )
+
         u_map: t.Optional[Array] = None
         lbfgs_state: t.Any = None
         # Every start is kept so the SMC mixture can be built from the modes
@@ -2041,7 +2192,8 @@ class LaplaceOptimizer(Optimizer):
             # than hidden compilation.
             draws = jnp.zeros((self.num_samples, u.shape[0]), dtype=dtype)
             started = time.perf_counter()
-            solve.lower(starts).compile()
+            if not distributed_starts:
+                solve.lower(starts).compile()
             transform_of.lower(u).compile()
             transform_of.lower(draws).compile()
             log_likelihood_of.lower(u[: self._n_physical], data, error).compile()
@@ -2055,19 +2207,39 @@ class LaplaceOptimizer(Optimizer):
                 jacobian_of.lower(u).compile()
             self.compile_time = time.perf_counter() - started
 
-            started = time.perf_counter()
-            # JAX dispatches asynchronously, so the result is waited on here:
-            # the optimiser loop runs on the device and the wall clock only
-            # measures it once something asks for the value.
-            (
-                u_maps_all,
-                states_all,
-                gradient_norms_all,
-                steps_all,
-                trials_all,
-                scores_all,
-            ) = jax.block_until_ready(solve(starts))
-            self.fit_time = time.perf_counter() - started
+            if distributed_starts:
+                # Every rank already holds the same merged start arrays; the
+                # solve and its compile are in ``distributed_fit_time``.
+                (
+                    u_maps_all,
+                    states_all,
+                    gradient_norms_all,
+                    steps_all,
+                    trials_all,
+                    scores_all,
+                ) = (
+                    jnp.asarray(distributed_maps),
+                    distributed_states,
+                    jnp.asarray(distributed_norms),
+                    jnp.asarray(distributed_steps),
+                    jnp.asarray(distributed_trials),
+                    jnp.asarray(distributed_scores),
+                )
+                self.fit_time = distributed_fit_time
+            else:
+                started = time.perf_counter()
+                # JAX dispatches asynchronously, so the result is waited on
+                # here: the optimiser loop runs on the device and the wall
+                # clock only measures it once something asks for the value.
+                (
+                    u_maps_all,
+                    states_all,
+                    gradient_norms_all,
+                    steps_all,
+                    trials_all,
+                    scores_all,
+                ) = jax.block_until_ready(solve(starts))
+                self.fit_time = time.perf_counter() - started
 
             # A quasi-Newton fit on the cloud boundary can stall at a kink of
             # the piecewise-linear layer window: the line search keeps returning
