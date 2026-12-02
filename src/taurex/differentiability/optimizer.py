@@ -86,8 +86,14 @@ _PROFILE_BATCH_BYTES = 8 * 1024 * 1024
 _PROFILE_ARRAYS_PER_DRAW = 5
 """Roughly how many ``(nlayers, nwn)`` arrays one forward pass keeps live."""
 
-_SMC_BATCH_BYTES = 4 * 1024 * 1024 * 1024
-"""Working set one batched SMC particle update is allowed to use."""
+_SMC_BATCH_BYTES = 8 * 1024 * 1024 * 1024
+"""Working set one batched SMC particle update is allowed to use per rank.
+
+The 50k retrieval measured 270 MB per particle in flight and 11.7 GB resident
+per rank at a batch of 8, on a node whose peak use was 72 of 264 GB and whose
+load1 peaked at ~70 of 128 cores. The batch, not the memory, was the small
+knob, so the budget is doubled.
+"""
 
 _SMC_ARRAYS_PER_PARTICLE = 12
 """Roughly how many ``(nlayers, nwn)`` arrays one particle keeps live."""
@@ -130,6 +136,22 @@ every basin is worth a little importance-sampling variance.
 
 _SMC_TARGET_ACCEPT = 0.8
 """HMC acceptance rate the step size of the SMC inner kernel aims for."""
+
+_SMC_STEP_GAIN = 1.0
+"""Multiplicative gain of the SMC step-size controller, per stage."""
+
+_SMC_MIN_STEP = 1e-4
+"""Smallest SMC HMC step size, in metric-whitened units."""
+
+_SMC_MAX_STEP = 1.0
+"""Largest SMC HMC step size, in metric-whitened units.
+
+With the metric equal to the target covariance, the whitened target has unit
+scale, so the four-leapfrog trajectory the SMC kernel uses is already unstable
+above a step of about one. A controller that leaves this range is reacting to a
+wrong metric, not to a hard posterior, so the bounds keep that reaction from
+turning into a frozen population.
+"""
 
 _SMC_MAX_KHAT = 0.7
 """Largest weight tail index whose importance estimate is trusted.
@@ -246,6 +268,54 @@ def _tempering_increment(
         else:
             high = middle
     return low
+
+
+def _smc_step_update(
+    step_size: float,
+    accepted: float,
+    target: float = _SMC_TARGET_ACCEPT,
+) -> float:
+    """Update the SMC HMC step size after one tempering stage.
+
+    Stan's dual averaging (``mu - sqrt(t)/gamma * h_bar``) needs hundreds of
+    iterations on one fixed target. A tempering ladder has a handful of stages
+    and the target changes at every one, so the same controller overshoots: on
+    the 11-parameter WFC3 run a first stage with acceptance 0.87 multiplied the
+    step from 0.5 to 5.64, the next stage rejected every particle, and four
+    stages later the step was 1.3e-3. At that size each particle moves about
+    0.005 of a posterior standard deviation per stage, so the population is no
+    longer rejuvenated and the posterior is just the resampled proposal.
+
+    A bounded multiplicative update has the same fixed point without the
+    transient. The bounds (``_SMC_MIN_STEP``, ``_SMC_MAX_STEP``) are in
+    whitened units, where a target covariance metric makes the posterior unit
+    scale: a step outside them means the metric is wrong, not the posterior
+    hard.
+
+    Parameters
+    ----------
+    step_size:
+        Step size the finished stage used
+
+    accepted:
+        Mean HMC acceptance rate of that stage
+
+    target:
+        Acceptance rate to aim for
+
+    Returns
+    -------
+    float
+        Step size for the next stage
+    """
+    updated = float(step_size) * np.exp(
+        _SMC_STEP_GAIN * (float(accepted) - float(target))
+    )
+    if not np.isfinite(updated):
+        # A non-finite acceptance is a broken stage, not a reason to lose the
+        # step size the ladder has built so far.
+        return float(np.clip(step_size, _SMC_MIN_STEP, _SMC_MAX_STEP))
+    return float(np.clip(updated, _SMC_MIN_STEP, _SMC_MAX_STEP))
 
 
 _NUTS_MAX_RHAT = 1.01
@@ -874,7 +944,6 @@ class LaplaceOptimizer(Optimizer):
         gradient_tolerance: t.Optional[float] = 1e-10,
         smc_fit_tolerance: t.Optional[float] = 1e-4,
         smc_max_iterations: t.Optional[int] = 60,
-        eigenvalue_floor: t.Optional[float] = 1e-3,
         prior_dominated_sigma: t.Optional[float] = 3.0,
         seed: t.Optional[int] = 0,
         device: t.Optional[str] = None,
@@ -965,14 +1034,6 @@ class LaplaceOptimizer(Optimizer):
             ``max_iterations``; the proposal only needs the mode it has
             already found. ``max_iterations`` is still the cap for the other
             samplers, whose reported MAP is the point of the fit.
-
-        eigenvalue_floor:
-            Smallest eigenvalue of the scaled Hessian kept when it is inverted,
-            as a fraction of the largest. It bounds the variance of the
-            directions the data does not constrain, so those parameters come
-            back prior dominated rather than undefined; directions with real
-            curvature sit orders of magnitude above it and keep their exact
-            inverse.
 
         prior_dominated_sigma:
             How far the *data* error bar along a posterior direction has to
@@ -1260,7 +1321,6 @@ class LaplaceOptimizer(Optimizer):
                 f"not {smc_fit_tolerance!r}"
             )
         self.smc_max_iterations = max(1, int(smc_max_iterations))
-        self.eigenvalue_floor = float(eigenvalue_floor)
         self.prior_dominated_sigma = (
             None
             if prior_dominated_sigma is None or float(prior_dominated_sigma) <= 0.0
@@ -3399,15 +3459,9 @@ class LaplaceOptimizer(Optimizer):
             jnp.asarray(weights, dtype=dtype),
             jnp.asarray(beta0, dtype=dtype),
         )
-        # Dual averaging on the log step size, driven by the acceptance rate
-        # of the stage that just finished. The tempering parameter changes
-        # between stages, so the step size follows the narrowing target rather
-        # than being tuned once.
+        # A bounded multiplicative controller, not Stan's dual averaging: the
+        # ladder has a handful of stages and the target changes at every one.
         log_step = np.log(self.smc_step_size)
-        log_step_bar = log_step
-        h_bar = 0.0
-        mu = np.log(10.0 * self.smc_step_size)
-        t0, gamma = 10.0, 0.05
 
         beta = beta0
         stage = 0
@@ -3497,15 +3551,8 @@ class LaplaceOptimizer(Optimizer):
             acceptance = info.update_info.acceptance_rate
             accepted = float(jnp.mean(acceptance))
 
-            step_number = float(stage)
-            eta = 1.0 / (step_number + t0)
-            h_bar = (1.0 - eta) * h_bar + eta * (_SMC_TARGET_ACCEPT - accepted)
-            log_step = mu - np.sqrt(step_number) / gamma * h_bar
-            log_step_bar = (
-                1.0 - 1.0 / step_number
-            ) * log_step_bar + (1.0 / step_number) * log_step
             log_step = float(
-                np.clip(min(log_step, log_step_bar), np.log(1e-8), np.log(1e2))
+                np.log(_smc_step_update(float(np.exp(log_step)), accepted))
             )
 
             self.info(
@@ -3855,11 +3902,8 @@ class LaplaceOptimizer(Optimizer):
         accepted = 0.0
         warned_accept = False
         ess_value = log_ess(log_weights)
+        # Same bounded multiplicative controller as the single-rank path.
         log_step = np.log(self.smc_step_size)
-        log_step_bar = log_step
-        h_bar = 0.0
-        mu = np.log(10.0 * self.smc_step_size)
-        t0, gamma = 10.0, 0.05
         key = jax.random.PRNGKey(0 if self.seed is None else int(self.seed))
         started = time.perf_counter()
 
@@ -3962,17 +4006,8 @@ class LaplaceOptimizer(Optimizer):
                     float(np.exp(log_step)),
                 )
 
-            step_number = float(stage)
-            eta = 1.0 / (step_number + t0)
-            h_bar = (1.0 - eta) * h_bar + eta * (
-                _SMC_TARGET_ACCEPT - accepted
-            )
-            log_step = mu - np.sqrt(step_number) / gamma * h_bar
-            log_step_bar = (
-                1.0 - 1.0 / step_number
-            ) * log_step_bar + (1.0 / step_number) * log_step
             log_step = float(
-                np.clip(min(log_step, log_step_bar), np.log(1e-8), np.log(1e2))
+                np.log(_smc_step_update(float(np.exp(log_step)), accepted))
             )
             beta += delta
             if rank == 0:
@@ -4419,6 +4454,13 @@ class LaplaceOptimizer(Optimizer):
             # vectors the length of the profile and spectrum grids, which is
             # cheaper to send than to re-evaluate the draws here.
             return mpi.broadcast(None)
+        if mpi.nprocs() > 1 and mpi.get_rank() != 0:
+            # Every rank used to evaluate every draw and then keep rank 0's
+            # copy. The bands are a full pass over the draws with a bounded
+            # batch, so that was N times the same work and N times the batch
+            # working set on the node for one answer. Only the fitting rank
+            # computes them; the others wait for the broadcast.
+            return mpi.broadcast(None)
 
         atmosphere = self.atmosphere
         # The draws are evaluated inside the compiled program, in a batch
@@ -4446,6 +4488,12 @@ class LaplaceOptimizer(Optimizer):
         temperature, active, inactive, depth = jax.block_until_ready(
             jax.jit(profile_of, device=self.device)(theta)
         )
+        # ``ForwardModel.compute_error`` clips the native spectrum at 1e-20
+        # after ``nan_to_num``. A Laplace posterior that is prior-wide in a
+        # weakly constrained direction can reach a draw with a numerically
+        # negative depth in a saturated band, and without the same clip the
+        # JAX and numpy bands disagree in that bin. Match the reference.
+        native_depth = jnp.maximum(jnp.nan_to_num(depth), 1e-20)
 
         # The SMC particles carry weights, so the band is the weighted
         # standard deviation of the same draws; for equal weights this is the
@@ -4468,11 +4516,14 @@ class LaplaceOptimizer(Optimizer):
             "active_mix_profile_std": np.asarray(weighted_std(active)),
             "inactive_mix_profile_std": np.asarray(weighted_std(inactive)),
         }
-        spectrum_dict = {"native_std": np.asarray(weighted_std(depth))}
+        spectrum_dict = {"native_std": np.asarray(weighted_std(native_depth))}
         if atmosphere.binning_matrix is not None:
             # One batched product instead of a vmap over the draws: the
             # operator is a plain matrix so there is nothing to map.
             binned = jnp.matmul(depth, atmosphere.binning_matrix.T)
+            # Same clip as ``compute_error``, applied after the binning the way
+            # the numpy reference applies it.
+            binned = jnp.maximum(jnp.nan_to_num(binned), 1e-20)
             spectrum_dict["binned_std"] = np.asarray(weighted_std(binned))
         result = (profile_dict, spectrum_dict)
         if mpi.nprocs() > 1:
@@ -4733,11 +4784,11 @@ class LaplaceOptimizer(Optimizer):
         A retrieval Hessian still spans many orders of magnitude across its
         eigenvalues, and its numerically null directions are what break a plain
         inversion. Everything is therefore divided by the largest entry of the
-        Hessian, which bounds the matrix, and a ridge of ``eigenvalue_floor`` is
-        added on top. The ridge caps the variance of the directions the data
-        does not constrain, so those parameters come back prior dominated
-        instead of undefined; directions with real curvature sit orders of
-        magnitude above it and are unaffected.
+        Hessian, which bounds the matrix, and the precision of every direction
+        is clipped from below at the prior's own precision. A posterior cannot
+        be wider than its prior, so that clip caps those variances at the prior
+        variance instead of letting them go undefined; directions with real
+        curvature sit orders of magnitude above it and are unaffected.
 
         The Hessian itself is taken with :func:`jax.hessian`, which is
         forward-over-reverse: one reverse pass per parameter, rather than the
@@ -4802,18 +4853,26 @@ class LaplaceOptimizer(Optimizer):
         scaled = hessian / largest
         # The directions the data does not constrain show up as eigenvalues far
         # below the curvature scale, or as small negative ones from numerical
-        # noise at the optimum. Clipping that spectrum at the floor keeps the
-        # matrix positive definite and caps the variance of those directions,
-        # while a well conditioned but correlated Hessian keeps its true inverse.
-        # A diagonal shift large enough to make the matrix diagonally dominant
-        # (the Gershgorin bound) would instead add the whole off-diagonal row to
-        # every diagonal entry and shrink the error bars of an ordinary
-        # retrieval by an order of magnitude.
+        # noise at the optimum. Inverting them needs a lower bound on the
+        # precision, and the bound that the model itself implies is the prior's:
+        # a posterior cannot be wider than its prior. The u-space prior is the
+        # logistic/standard-normal one, whose variance is ``pi**2 / 3``, so its
+        # precision is ``3 / pi**2``; in the units of ``scaled`` that is
+        # ``3 / (pi**2 * largest)``. Clipping there caps every covariance
+        # eigenvalue at ``pi**2 / 3``.
+        #
+        # The floor used to be ``eigenvalue_floor`` times the largest eigenvalue.
+        # That is fine for a well conditioned Hessian, but a retrieval Hessian
+        # with several weakly constrained combinations spans more than three
+        # decades, and the relative floor then becomes an enormous absolute
+        # precision: on the 11-parameter WFC3 fit it pinned every soft direction
+        # to a variance of 1e-3. The SMC proposal was then ~100x too narrow
+        # (importance weights collapsed to 2/1024 and the run fell back to the
+        # prior) and the HMC metric forced a step size of 1e-3, which froze the
+        # particles. The prior cap is the bound the model actually implies.
         eigenvalues, eigenvectors = np.linalg.eigh(scaled)
-        floor = max(
-            self.eigenvalue_floor * float(np.max(np.abs(eigenvalues))),
-            np.finfo(float).tiny,
-        )
+        prior_precision = 3.0 / np.pi**2
+        floor = max(prior_precision / largest, np.finfo(float).tiny)
         clipped = (eigenvectors * np.clip(eigenvalues, floor, None)) @ eigenvectors.T
 
         covariance = np.linalg.inv(clipped)

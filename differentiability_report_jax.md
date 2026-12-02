@@ -37,13 +37,19 @@ picks what happens next, all of it off that one fit:
 
 - `laplace` (default): `num_samples` draws from that Gaussian give the medians,
   the errors and the profile bands; `covariance` is the Hessian's. The Hessian is
-  inverted after its eigenvalue spectrum is clipped at `eigenvalue_floor` of the
-  largest, which keeps the matrix positive definite while a well conditioned but
-  correlated Hessian keeps its exact inverse. Retrieval parameters are strongly
-  correlated, so a diagonal ridge strong enough to force positive definiteness
-  (the Gershgorin bound) would add the off-diagonal row to every diagonal entry
-  and shrink every error bar by an order of magnitude; that is what an earlier
-  revision did, and it is why its Laplace posteriors looked too narrow.
+  inverted after its precision spectrum is clipped from below at the prior's own
+  precision (`3/pi^2` in `u`, so the variance of a direction the data leave
+  free is capped at the prior variance `pi^2/3`). That is the bound the model
+  implies: a posterior cannot be wider than its prior, and the cap keeps the
+  matrix positive definite. A retrieval Hessian spans six or more decades, so a
+  floor relative to its largest eigenvalue is a huge absolute precision; an
+  earlier revision used one (`eigenvalue_floor = 1e-3`) and it pinned every
+  weakly constrained direction to a variance of `1e-3`, which is what made the
+  Laplace and SMC posteriors look like a narrow spike. Retrieval parameters are
+  strongly correlated, so a diagonal ridge strong enough to force positive
+  definiteness (the Gershgorin bound) would instead add the off-diagonal row to
+  every diagonal entry and shrink every error bar by an order of magnitude;
+  that is what an even earlier revision did.
 - `nuts`: NumPyro's NUTS from the mode, whitened by the Laplace covariance.
   Exact, equally weighted draws, one trajectory of gradients each. NumPyro is a
   required dependency; there is no second NUTS implementation and no silent
@@ -102,17 +108,18 @@ different things look like that, and they need different treatment.
   Their posterior is the prior, but the clipped Laplace covariance can still be
   far narrower than the prior there, which stretches the whitened target and
   turns a flat direction into trajectories of thousands of leapfrogs, or an SMC
-  proposal whose weights collapse to one particle. The flatness is a
-  degeneracy, a *combination* of parameters the data leave free, so testing one
-  coordinate at a time misses it (each coordinate of the combination looks
-  constrained) and can flag a coordinate the data does constrain. The optimiser
-  therefore diagonalises the data curvature, the Hessian of the negative log
-  posterior minus its prior-and-Jacobian part, and any direction whose data
-  error bar exceeds `prior_dominated_sigma` (default 3) prior standard
-  deviations is given the prior's own variance in `u` (the logistic `pi^2/3`)
-  for the whitening and the SMC proposal. The target is unchanged, the number
-  of flat directions and the effective dimension are logged, and
-  `prior_dominated_sigma = None` turns the test off.
+  proposal whose weights collapse to one particle. The inversion cap above
+  already enforces the bound; on top of it, the flatness is a *degeneracy*, a
+  combination of parameters the data leave free, so testing one coordinate at a
+  time misses it (each coordinate of the combination looks constrained) and can
+  flag a coordinate the data does constrain. The optimiser therefore also
+  diagonalises the data curvature, the Hessian of the negative log posterior
+  minus its prior-and-Jacobian part, and any direction whose data error bar
+  exceeds `prior_dominated_sigma` (default 3) prior standard deviations is given
+  the prior's own variance in `u` (the logistic `pi^2/3`) for the whitening and
+  the SMC proposal. The target is unchanged, the number of flat directions and
+  the effective dimension are logged, and `prior_dominated_sigma = None` turns
+  the test off.
 
 The proposal also has to survive a posterior that bends away from the local
 Hessian or is multimodal. Before committing to a tempering ladder, SMC tries the
@@ -201,13 +208,27 @@ and 128 threads on one spectrum mostly contend, so the samplers are laid out as
 several MPI ranks per node (`JAX_MPI_RANKS`, default 4, each with a slice of the
 node's cores): SMC splits the particle axis and NUTS splits the chains
 (`num_chains` must be a multiple of `nodes * JAX_MPI_RANKS`, so every rank draws
-the same number of chains), while laplace only fits and broadcasts. The SMC
-particle batch is kept small (`smc_batch_size` default 8) because one particle
-needs roughly 2 GB while it is evaluated, and the node has to fit every rank's
-batch. Two nodes halve an SMC ladder or a NUTS run;
+the same number of chains), while laplace only fits and broadcasts. Two nodes
+halve an SMC ladder or a NUTS run;
 ``submit.sh`` raises ``smc`` and ``nuts`` to two nodes unless `JAX_MIN_NODES=1` is
 exported, while ``laplace`` keeps the nodes it is given. ``poetry.lock`` has no
 `numpyro`, `jax`, `optax` or `blackjax`: run `poetry lock` first.
+
+The first 50k SMC run on the two-node layout measured where the budget goes, and
+it was not memory. The node has 264 GB; peak use was 72 GB. Each of the four
+ranks held 11.7 GB resident (the fourth, which runs the four-start mode fit,
+14.6 GB), of which only the particle batch is controllable, and `load1` peaked
+at 70 of 128 cores. So the batch of 8 was leaving cores idle, not protecting
+memory: it is now 16, which is ~4.3 GB of batch per rank and ~17 GB per node.
+The two other findings from the same profile: the mode fit costs 34% of the wall
+time on rank 0 while the other seven ranks wait, and every rank used to evaluate
+the full profile bands before rank 0's copy was broadcast. The second is fixed
+(the bands are computed on the fitting rank only); the first is the next
+target, since the four L-BFGS starts could be split over four ranks. The ladder
+itself is compute-bound and uniform at ~98 s per stage, 1/6 of which is the
+extra likelihood sweep that re-evaluates the moved particles to choose the next
+tempering increment; recovering the final log density from the HMC state would
+remove it.
 
 The compiled programs are shared through `JAX_COMPILATION_CACHE_DIR`, but a CPU
 executable does not always serialise, and then a rank-0 warm-up followed by a
@@ -279,6 +300,20 @@ win the best-start selection over a converged one. On a prior start the HMC
 metric is the spread of the prior draws rather than the Laplace at the mode, and
 every stage updates it from the moved particles, blended with the uniform
 weights so a collapsed stage cannot freeze it to a point.
+
+The step size of that kernel is adapted multiplicatively, with a bounded gain,
+not with Stan's dual averaging. Dual averaging is designed for hundreds of
+iterations on one fixed target; a tempering ladder has a handful of stages and
+the target changes at every one. On the first 11-parameter WFC3 run it
+multiplied the step from 0.5 to 5.64 after one high-acceptance stage, the next
+stage rejected every particle, and four stages later the step was `1.3e-3`. At
+that size a particle moves about 0.005 posterior standard deviations per stage,
+so the population is never rejuvenated: every stage is pure importance
+resampling, and the final weighted cloud is a handful of points on the
+likelihood peak, which is exactly what a Laplace posterior looks like. The
+replacement (`_smc_step_update`) reacts by at most `e^(+-1)` per stage and is
+bounded to `[1e-4, 1]` in whitened units, where the metric makes the target unit
+scale. Both the sharded and the single-rank ladders use it.
 
 These three are the whole set: `laplace`, `nuts` and `smc`. The `importance`
 sampler that earlier revisions exposed is the zero-gradient branch of `smc`

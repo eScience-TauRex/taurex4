@@ -51,7 +51,9 @@
 #   JAX_NUM_PARTICLES=1024  smc particles; also its posterior resolution
 #   JAX_SMC_HMC_STEPS=4     smc leapfrogs per particle per stage
 #   JAX_SMC_MAX_STEPS=20    smc stage cap; a ladder that hits it is reported
-#   JAX_SMC_BATCH_SIZE=8    smc particles per vmapped batch (memory knob)
+#   JAX_SMC_BATCH_SIZE=16   smc particles per vmapped batch; the measured memory
+#                           (11.7 GB/rank at 8) leaves room for twice the batch
+#                           and the extra independent work fills more cores
 #   JAX_N_STARTS=4          mode-search starts; smc uses them for its mixture
 #   JAX_START_SCALE=1.0     spread of those starts in unconstrained space
 #   JAX_SMC_MODES=4         distinct modes kept in the smc proposal
@@ -155,11 +157,13 @@ if [ "$SOLVER" = jax ] && [ "$JAX_SAMPLER" != laplace ] \
     MULTI_RANK=1
 fi
 
-# One particle needs about 2 GB while it is evaluated, so the batch is the
-# memory knob. Sharding a node over several ranks keeps each rank's batch small
-# and the node's total in check; a single task can afford a larger batch.
+# One particle is about 270 MB in flight at R50k, and the 50k SMC run peaked
+# at 11.7 GB per rank with a batch of 8, on a node that used 72 of its 264 GB
+# and whose load1 peaked at ~70 of 128 cores. The batch was what kept the cores
+# idle, not the memory, so a shard runs 16 particles at a time: that is ~4.3 GB
+# of batch per rank (~17 GB per node) and still leaves most of the node free.
 if [ -z "$JAX_SMC_BATCH_SIZE" ]; then
-    [ "$MULTI_RANK" = 1 ] && JAX_SMC_BATCH_SIZE=8 || JAX_SMC_BATCH_SIZE=32
+    [ "$MULTI_RANK" = 1 ] && JAX_SMC_BATCH_SIZE=16 || JAX_SMC_BATCH_SIZE=32
 fi
 
 # Every rank samples chains_here = num_chains/total_ranks, so the chains must

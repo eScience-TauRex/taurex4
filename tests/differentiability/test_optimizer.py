@@ -634,6 +634,65 @@ def test_prior_dominated_detection_can_be_disabled():
     np.testing.assert_allclose(adjusted, covariance)
 
 
+def test_hessian_covariance_is_capped_at_the_prior_variance():
+    """A flat Hessian direction can be no wider than the prior.
+
+    The relative eigenvalue floor used to clip every soft direction of a
+    many-decade Hessian to 1e-3, which made the SMC proposal orders of
+    magnitude too narrow. A direction whose true posterior variance is 2 must
+    keep 2, and a genuinely flat one must land on the prior variance.
+    """
+    optimizer = LaplaceOptimizer()
+    covariance, variance_scale = optimizer._covariance_from_hessian(
+        np.diag([1e6, 0.5, 1e-6])
+    )
+    eigenvalues = np.linalg.eigvalsh(covariance * variance_scale)
+    np.testing.assert_allclose(
+        eigenvalues, [1e-6, 2.0, np.pi**2 / 3.0], rtol=1e-9
+    )
+
+
+def test_hessian_covariance_with_flat_directions_stays_usable():
+    """A Hessian with several negative/flat eigenvalues still factors."""
+    optimizer = LaplaceOptimizer()
+    covariance, variance_scale = optimizer._covariance_from_hessian(
+        np.diag([1e6, -1e-3, 0.0, 1e-8])
+    )
+    eigenvalues = np.linalg.eigvalsh(covariance * variance_scale)
+    assert np.all(eigenvalues > 0.0)
+    assert np.all(eigenvalues <= np.pi**2 / 3.0 * (1.0 + 1e-7))
+    assert LaplaceOptimizer._is_usable_covariance(covariance)
+
+
+def test_smc_step_update_is_bounded_and_does_not_collapse():
+    """One bad stage cannot send the SMC step to zero.
+
+    The Stan-style controller multiplied the step by ten after a high-acceptance
+    stage and then drove it to 1e-3 within four stages, where the particles
+    stopped moving. The replacement is multiplicative and bounded, so it can
+    correct a bad metric over the ladder instead of freezing.
+    """
+    from taurex.differentiability.optimizer import _SMC_MAX_STEP
+    from taurex.differentiability.optimizer import _SMC_MIN_STEP
+    from taurex.differentiability.optimizer import _SMC_TARGET_ACCEPT
+    from taurex.differentiability.optimizer import _smc_step_update
+
+    assert _smc_step_update(0.5, _SMC_TARGET_ACCEPT) == pytest.approx(0.5)
+    # A high-acceptance stage cannot push the step above the stable range.
+    assert _smc_step_update(0.5, 0.87) <= _SMC_MAX_STEP
+    # A rejected stage shrinks it by a bounded factor, not by orders of
+    # magnitude: the run can still recover on the next stage.
+    after_reject = _smc_step_update(_smc_step_update(0.5, 0.87), 0.0)
+    assert 0.1 < after_reject < 0.5
+    step = 0.5
+    for _ in range(50):
+        step = _smc_step_update(step, 0.0)
+    assert step == pytest.approx(_SMC_MIN_STEP)
+    assert _smc_step_update(1.0, 1.0) <= _SMC_MAX_STEP
+    # A non-finite acceptance keeps the step instead of poisoning it.
+    assert _smc_step_update(0.4, float("nan")) == pytest.approx(0.4)
+
+
 def test_nuts_whitens_a_flat_direction_with_the_prior(taurex_model, observation):
     """A coordinate the data barely constrains is given the prior scale.
 
