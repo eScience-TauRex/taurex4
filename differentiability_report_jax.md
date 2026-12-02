@@ -17,9 +17,10 @@ the HDF5 layout are untouched.
 
 `src/taurex/differentiability/` holds `physics.py` (profile, path matrix, opacity
 interpolation, smoothing), `model.py` (`Atmosphere`), `optimizer.py`
-(`LaplaceOptimizer`) and `__init__.py`. `pyproject.toml` gains the
-`differentiable` extra (`jax`, `optax`, `blackjax`, `numpyro`) and the entry point
-that resolves `optimizer = laplace`.
+(`LaplaceOptimizer`) and `__init__.py`. `pyproject.toml` adds `numpyro` to the
+required dependencies (the `nuts` sampler is NumPyro's NUTS and has no
+fallback), the `differentiable` extra (`jax`, `optax`, `blackjax`) and the entry
+point that resolves `optimizer = laplace`.
 
 ```console
 $ pip install -e . --no-deps
@@ -43,12 +44,10 @@ picks what happens next, all of it off that one fit:
   (the Gershgorin bound) would add the off-diagonal row to every diagonal entry
   and shrink every error bar by an order of magnitude; that is what an earlier
   revision did, and it is why its Laplace posteriors looked too narrow.
-- `nuts`: NUTS from the mode, whitened by the Laplace covariance. Exact,
-  equally weighted draws, one trajectory of gradients each. The backend is
-  NumPyro's maintained `numpyro.infer.NUTS` by default (`nuts_backend = auto`
-  selects it when importable) and falls back to the in-tree blackjax
-  implementation otherwise; both run in the same whitened coordinates and
-  return the same diagnostics. Its cost is
+- `nuts`: NumPyro's NUTS from the mode, whitened by the Laplace covariance.
+  Exact, equally weighted draws, one trajectory of gradients each. NumPyro is a
+  required dependency; there is no second NUTS implementation and no silent
+  fallback. Its cost is
   `num_samples * leapfrogs_per_draw` gradients, so the Laplace covariance is what
   keeps the trajectories short. The run logs the leapfrogs per draw: tens is a
   healthy whitening, and a value near the `max_num_doublings` ceiling means the
@@ -208,7 +207,7 @@ needs roughly 2 GB while it is evaluated, and the node has to fit every rank's
 batch. Two nodes halve an SMC ladder or a NUTS run;
 ``submit.sh`` raises ``smc`` and ``nuts`` to two nodes unless `JAX_MIN_NODES=1` is
 exported, while ``laplace`` keeps the nodes it is given. ``poetry.lock`` has no
-`jax`, `optax`, `blackjax` or `numpyro`: run `poetry lock` first.
+`numpyro`, `jax`, `optax` or `blackjax`: run `poetry lock` first.
 
 The compiled programs are shared through `JAX_COMPILATION_CACHE_DIR`, but a CPU
 executable does not always serialise, and then a rank-0 warm-up followed by a
@@ -226,16 +225,15 @@ inverse Hessian their width is right for a correlated, well conditioned fit.
 and with the Laplace whitening it costs tens of gradients per draw. A chain that
 starts at one mode cannot cross to another one, so it is the wrong tool when the
 posterior is split between a cloudy and a clear solution: it will report one
-branch as if it were the whole posterior. Its warm-up now adapts **every chain at
-once under `jax.vmap`**, as NumPyro (and therefore exojax) does, instead of
-adapting one chain and copying it; each chain also starts from its own jittered
-point in the whitened space, with one chain kept at the mode as a safe reference.
-The pooled step size and metric are used for the sampling phase, so the chains
-share one target but not one adaptation. This is what makes the split-chain
-diagnostics meaningful: before, every chain was an identical copy at draw zero.
+branch as if it were the whole posterior. NumPyro vectorises the chains, so its
+window adaptation adapts **every chain at once**; each chain also starts from its
+own jittered point in the whitened space, with one chain kept at the mode as a
+safe reference. All chains share one target while the shards adapt independently,
+so the split-chain diagnostics measure real disagreement rather than copies of
+one chain.
 
 The run reports the convergence diagnostics exojax's NUTS benchmark uses, computed
-in numpy so neither ArviZ nor NumPyro is required to *read* them: rank-normalised
+in numpy so reading them does not depend on ArviZ: rank-normalised
 split R-hat (worst of the positive and folded values), rank-normalised bulk ESS,
 tail ESS at the 5%/95% indicators, and the number of divergent transitions. The
 quality rules are `R-hat < 1.01`, bulk ESS at least 400, at least four chains and
@@ -245,14 +243,18 @@ carries the full per-parameter report. `num_warmup` and `num_samples` are the
 knobs that matter; if the logged leapfrogs sit at the `2^max_num_doublings`
 ceiling, the metric is still wrong and the draws are truncated.
 
-`nuts_backend` chooses the implementation: `auto` (default) uses NumPyro's
-`MCMC(NUTS(chain_method="vectorized"))` when `numpyro` imports and falls back to
-blackjax otherwise; `numpyro` and `blackjax` force one. Both backends sample the
-same target — an improper uniform in the whitened `v` plus the existing log
-density through `u = u_map + L v` — so no prior is applied twice and the draws
-are comparable. NumPyro is an optional dependency (`pip install numpyro`, or
-`pip install .[differentiable]`); the diagnostics above stay in numpy so a
-NumPyro-less install still reports them. The pilot stays
+`nuts` uses NumPyro's `MCMC(NUTS(chain_method="vectorized"))`: the model is an
+improper uniform in the whitened `v` plus `numpyro.factor` of the existing log
+density through `u = u_map + L v`, so no prior is applied twice and the target is
+exactly the optimiser's objective. NumPyro is a required dependency (it is in
+`pyproject.toml`, so `pip install .` brings it, and `submit.sh` refuses an `nuts`
+run that cannot import it with an unmissable banner). The optimiser also checks
+it when the input file is read, before the mode fit, and raises the same banner
+instead of spending minutes on a fit it cannot use; `laplace` and `smc` still
+work without it. `laplace` and `smc` do not import NumPyro at all.
+
+The pilot runs on NumPyro too, so there is one NUTS implementation to trust; the
+numpy diagnostics stay independent of ArviZ. The pilot stays
 off (it doubled the sequential NUTS work before the real warm-up), and the dense
 mass matrix stays off because the Laplace whitening already removes the
 correlations.
@@ -314,8 +316,8 @@ sampler; its HMC-NUTS is NumPyro's NUTS (vectorised chains) with a strict
 diagnostic report. The parts worth adopting were the ones that make a NUTS run
 *checkable* and its chains independent:
 
-- every chain is warmed up in parallel under `jax.vmap` (`numpyro.infer.MCMC`
-  does the same), instead of adapting one chain and copying it;
+- the chains are drawn and warmed up together (`numpyro.infer.MCMC`
+  vectorises them), instead of adapting one chain and copying it;
 - each chain starts from its own point, so split-chain R-hat is meaningful;
 - rank-normalised split R-hat, bulk and tail ESS, and divergences are reported
   against the thresholds `R-hat < 1.01`, `ESS >= 400`, `>= 4` chains and zero
@@ -324,8 +326,7 @@ divergences, and a failing run says so;
   the user to infer from a corner plot.
 
 The diagnostics are implemented in numpy (`_nuts_diagnostics` and helpers), so
-neither ArviZ nor NumPyro is a dependency; the sampler is NumPyro's when
-installed and blackjax otherwise (`nuts_backend`). The
+ArviZ is not needed. The
 hand-specified inverse mass matrix from exojax's older scripts is not needed
 because the Laplace whitening derives it. Their nested-sampling alternative
 (JAXNS) is not adopted: nested sampling was ruled out for this work.

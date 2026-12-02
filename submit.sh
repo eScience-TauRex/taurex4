@@ -12,11 +12,12 @@
 #   solver            multinest [default] | laplace | nuts | smc
 #
 # laplace|nuts|smc select the differentiability plugin's optimizer: it fits the
-# mode and draws with that sampler (smc also returns log Z). Nuts and smc shard
-# over MPI ranks, JAX_MPI_RANKS per node: smc splits the particle axis and nuts
-# splits the chains (num_chains must be a multiple of the total rank count).
-# laplace only fits on rank 0 and broadcasts. multinest runs taurex3 under
-# mpirun.
+# mode and draws with that sampler (smc also returns log Z). nuts is NumPyro's
+# NUTS and requires numpyro (pip install numpyro); there is no other backend.
+# Nuts and smc shard over MPI ranks, JAX_MPI_RANKS per node: smc splits the
+# particle axis and nuts splits the chains (num_chains must be a multiple of the
+# total rank count). laplace only fits on rank 0 and broadcasts. multinest runs
+# taurex3 under mpirun.
 #
 # A sharded jax sampler (nuts, smc) is raised to JAX_MIN_NODES (default 2)
 # when fewer nodes are requested. laplace does not shard, so it keeps the nodes
@@ -235,29 +236,35 @@ fi
 if [ "$SOLVER" = jax ]; then
     [ -x "$VENV/bin/python" ] || { echo "$VENV/bin/python not found" >&2; exit 2; }
     MODS=taurex.differentiability
-    if [ "$JAX_SAMPLER" = smc ]; then
-        MODS="$MODS blackjax.smc.tempered"
-    else
-        MODS="$MODS blackjax"
-    fi
+    case "$JAX_SAMPLER" in
+        smc) MODS="$MODS blackjax.smc.tempered" ;;
+        # numpyro is the required nuts sampler; there is no blackjax fallback.
+        nuts) MODS="$MODS numpyro" ;;
+    esac
     if [ "$NODES" -gt 1 ] || [ "$MULTI_RANK" = 1 ]; then
         MODS="$MODS mpi4py"
     fi
     for m in $MODS; do
-        "$VENV/bin/python" -c "import $m" >/dev/null \
-            || { echo "$VENV cannot import $m: install the jax deps" >&2; exit 2; }
+        "$VENV/bin/python" -c "import $m" >/dev/null 2>&1 || {
+            if [ "$m" = numpyro ]; then
+                cat >&2 <<'BANNER'
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+!!  nuts requires numpyro, and this environment cannot import it.
+!!
+!!      .venv_jax/bin/python -m pip install numpyro
+!!
+!!  There is no blackjax fallback. Use `laplace` or `smc` without it.
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+BANNER
+            else
+                echo "$VENV cannot import $m: install the jax deps" >&2
+            fi
+            exit 2
+        }
     done
-    # numpyro is optional: `auto` falls back to blackjax without it. Say which
-    # sampler this job will actually run, so a slower-than-expected nuts run is
-    # not a mystery.
     if [ "$JAX_SAMPLER" = nuts ]; then
-        if "$VENV/bin/python" -c "import numpyro" >/dev/null 2>&1; then
-            echo "nuts     : numpyro $( "$VENV/bin/python" -c \
-                'import numpyro; print(numpyro.__version__)' )"
-        else
-            echo "nuts     : numpyro is not installed, so this run uses blackjax" \
-                "(pip install numpyro to use the maintained sampler)"
-        fi
+        echo "nuts     : numpyro $( "$VENV/bin/python" -c \
+            'import numpyro; print(numpyro.__version__)' )"
     fi
 fi
 

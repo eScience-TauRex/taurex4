@@ -1365,60 +1365,21 @@ def test_bulk_ess_matches_a_known_ar1_process():
     assert _bulk_ess(chains) == pytest.approx(expected, rel=0.15)
 
 
-def _record_nuts_backend(monkeypatch, calls):
-    """Replace both backends with recorders so the dispatcher is tested alone."""
-
-    def make(name):
-        def backend(self, *args, **kwargs):
-            calls.append(name)
-            return np.zeros((2, 1))
-
-        return backend
-
-    monkeypatch.setattr(
-        LaplaceOptimizer, "_run_nuts_blackjax", make("blackjax")
-    )
-    monkeypatch.setattr(
-        LaplaceOptimizer, "_run_nuts_numpyro", make("numpyro")
-    )
-
-
-def test_nuts_backend_blackjax_is_honoured(monkeypatch):
-    """An explicit blackjax choice never touches the NumPyro backend."""
-    calls = []
-    _record_nuts_backend(monkeypatch, calls)
-    optimizer = LaplaceOptimizer(sampler="nuts", nuts_backend="blackjax")
-    optimizer._run_nuts(lambda u: u, np.zeros(1), np.eye(1), 1.0, lambda u: u)
-    assert calls == ["blackjax"]
-
-
-def test_nuts_backend_numpyro_is_honoured(monkeypatch):
-    """An explicit numpyro choice must not fall back silently."""
-    pytest.importorskip("numpyro")
-    calls = []
-    _record_nuts_backend(monkeypatch, calls)
-    optimizer = LaplaceOptimizer(sampler="nuts", nuts_backend="numpyro")
-    optimizer._run_nuts(lambda u: u, np.zeros(1), np.eye(1), 1.0, lambda u: u)
-    assert calls == ["numpyro"]
-
-
-def test_nuts_backend_auto_prefers_numpyro(monkeypatch):
-    """``auto`` selects the maintained sampler when it is importable."""
-    pytest.importorskip("numpyro")
-    calls = []
-    _record_nuts_backend(monkeypatch, calls)
-    optimizer = LaplaceOptimizer(sampler="nuts", nuts_backend="auto")
-    optimizer._run_nuts(lambda u: u, np.zeros(1), np.eye(1), 1.0, lambda u: u)
-    assert calls == ["numpyro"]
-
-
-def test_nuts_backend_auto_falls_back_to_blackjax(monkeypatch):
-    """``auto`` still runs when NumPyro is absent instead of failing."""
-    calls = []
-    _record_nuts_backend(monkeypatch, calls)
+def test_nuts_requires_numpyro(monkeypatch, caplog):
+    """A missing numpyro is a loud error, not a silent fallback."""
     # ``sys.modules[name] = None`` makes ``import name`` raise ImportError.
     monkeypatch.setitem(sys.modules, "numpyro", None)
-    optimizer = LaplaceOptimizer(sampler="nuts", nuts_backend="auto")
-    optimizer._run_nuts(lambda u: u, np.zeros(1), np.eye(1), 1.0, lambda u: u)
-    assert calls == ["blackjax"]
+    with caplog.at_level("WARNING", logger="taurex.Jax"):
+        with pytest.raises(ImportError) as error:
+            LaplaceOptimizer(sampler="nuts")
+    assert "pip install numpyro" in str(error.value)
+    assert "no blackjax fallback" in str(error.value)
+    assert any("pip install numpyro" in record.message for record in caplog.records)
+
+
+def test_laplace_does_not_need_numpyro(monkeypatch):
+    """Only the nuts sampler requires numpyro; the others still construct."""
+    monkeypatch.setitem(sys.modules, "numpyro", None)
+    for sampler in ("laplace", "smc"):
+        LaplaceOptimizer(sampler=sampler)
 
