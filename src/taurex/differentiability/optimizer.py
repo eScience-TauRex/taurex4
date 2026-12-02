@@ -59,7 +59,7 @@ from .model import Atmosphere
 
 Array = jax.Array
 
-_OPTIMIZER_REVISION = "2026-12 sharded SMC, reusable metric"
+_OPTIMIZER_REVISION = "2026-12 numpyro NUTS backend"
 """Marker printed at the start of a fit, so a stale cluster install is visible."""
 
 _NON_FINITE_OBJECTIVE = 1e10
@@ -172,6 +172,280 @@ def _tempered_log_weights(
         return np.zeros_like(scaled)
     scaled = beta * scaled
     return np.where(np.isnan(scaled), -np.inf, scaled)
+
+
+def _effective_sample_size(log_weights: npt.NDArray[np.float64]) -> float:
+    """Kish effective sample size of unnormalised log weights.
+
+    The quantity is shift invariant, so it can be applied to unnormalised
+    weights. It returns the count itself, not its logarithm.
+    """
+    from scipy import special as scipy_special
+
+    values = np.asarray(log_weights, dtype=float)
+    return float(
+        np.exp(
+            2.0 * scipy_special.logsumexp(values)
+            - scipy_special.logsumexp(2.0 * values)
+        )
+    )
+
+
+def _tempering_increment(
+    log_like: npt.NDArray[np.float64],
+    target_fraction: float,
+    max_delta: float,
+) -> float:
+    """Largest increment that leaves ``target_fraction`` of the particles effective.
+
+    The returned increment is the one whose tempered weights
+    ``exp(delta * log_like)`` have an effective sample size of
+    ``target_fraction * N``. The comparison is done in logarithms: the ESS is a
+    *count* and must be compared with ``target_fraction * N`` (or its log with
+    ``log(target_fraction * N)``), not with ``log(target_fraction * N)``
+    directly. Comparing a count with a logarithm makes the solver target an ESS
+    of ``log(N)`` particles, which collapses every stage to a handful of
+    particles and freezes the population.
+
+    Parameters
+    ----------
+    log_like:
+        Log likelihood of the particles the increment will reweight
+
+    target_fraction:
+        Fraction of the particles that must stay effective, in ``(0, 1)``
+
+    max_delta:
+        Largest increment allowed, normally the remaining tempering range
+
+    Returns
+    -------
+    float
+        The largest increment whose tempered ESS is still at the target
+    """
+    fraction = float(target_fraction)
+    if not 0.0 < fraction < 1.0:
+        raise ValueError(
+            f"target_fraction must lie in (0, 1), not {target_fraction!r}"
+        )
+    values = np.asarray(log_like, dtype=float)
+    target_log = np.log(fraction * values.size)
+
+    def objective(delta: float) -> float:
+        ess = _effective_sample_size(_tempered_log_weights(delta, values))
+        if not np.isfinite(ess):
+            # Every particle has zero density at this increment; treat it as the
+            # worst possible sample so the bisection moves towards zero.
+            ess = 1.0
+        return np.log(max(ess, 1.0)) - target_log
+
+    limit = float(max_delta)
+    if objective(limit) >= 0.0:
+        return limit
+    if objective(0.0) <= 0.0:
+        return 0.0
+    low, high = 0.0, limit
+    for _ in range(60):
+        middle = 0.5 * (low + high)
+        if objective(middle) > 0.0:
+            low = middle
+        else:
+            high = middle
+    return low
+
+
+_NUTS_MAX_RHAT = 1.01
+"""Strict upper limit for the rank-normalised split R-hat."""
+
+_NUTS_MIN_ESS = 400.0
+"""Minimum bulk effective sample size accepted for a NUTS run."""
+
+_NUTS_MIN_CHAINS = 4
+"""Fewest chains a split-chain diagnostic is meaningful with."""
+
+_NUTS_INIT_SCALE = 0.5
+"""Spread of the per-chain NUTS starting points in the whitened space.
+
+Multi-chain warm-up starts every chain at its own point, so the chains are not
+identical at draw zero and the split-chain diagnostics measure something. The
+scale is in units of the Laplace whitening, where the posterior is roughly a
+standard normal, so half a standard deviation is a small, safe jitter.
+"""
+
+
+def _rank_normalise(chains: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    """Rank-normal transform pooled over every chain (Vehtari et al. 2021).
+
+    The ranks are taken across *all* draws, not within one chain: ranking each
+    chain separately maps a shifted chain onto the same standard normal and
+    would hide the very difference the diagnostic is meant to find.
+    """
+    from scipy.stats import norm
+
+    values = np.asarray(chains, dtype=float)
+    shape = values.shape
+    flat = values.reshape(-1)
+    order = np.argsort(np.argsort(flat))
+    transformed = norm.ppf((order + 0.375) / (flat.size + 0.25))
+    return transformed.reshape(shape)
+
+
+def _split_chains(chains: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    """Split every chain in half, doubling the chain count."""
+    values = np.asarray(chains, dtype=float)
+    half = values.shape[-1] // 2
+    return np.concatenate([values[:, :half], values[:, half : 2 * half]], axis=0)
+
+
+def _rhat_from_chains(chains: npt.NDArray[np.float64]) -> float:
+    """Classic between/within chain R-hat of already split chains."""
+    _, draws = chains.shape
+    means = chains.mean(axis=1)
+    within = chains.var(axis=1, ddof=1).mean()
+    if not np.isfinite(within) or within <= 0.0:
+        return float("inf")
+    between = draws * means.var(ddof=1)
+    variance = (draws - 1.0) / draws * within + between / draws
+    return float(np.sqrt(variance / within))
+
+
+def _rank_rhat(chains: npt.NDArray[np.float64]) -> float:
+    """Worst of rank-normalised and folded rank-normalised split R-hat."""
+    values = np.asarray(chains, dtype=float)
+    if values.shape[0] < 2 or values.shape[1] < 4:
+        return float("nan")
+    split = _split_chains(values)
+    positive = _rhat_from_chains(_rank_normalise(split))
+    folded = _rhat_from_chains(
+        _rank_normalise(np.abs(split - np.median(values)))
+    )
+    return max(positive, folded)
+
+
+def _ess_autocorr(chains: npt.NDArray[np.float64]) -> float:
+    """Effective sample size from the initial positive sequence.
+
+    The estimator is the Stan/ArviZ one: the autocorrelation is measured
+    against the between-plus-within variance, and Geyer's initial positive
+    sequence truncates the sum so that a noisy tail cannot inflate it.
+    """
+    chains = np.asarray(chains, dtype=float)
+    n_chains, draws = chains.shape
+    means = chains.mean(axis=1)
+    within = chains.var(axis=1, ddof=1).mean()
+    if not np.isfinite(within) or within <= 0.0:
+        return 0.0
+    variance = (draws - 1.0) / draws * within + means.var(ddof=1)
+    if not np.isfinite(variance) or variance <= 0.0:
+        return 0.0
+    autocovariance = np.empty(draws)
+    for lag in range(draws):
+        products = (
+            (chains[:, : draws - lag] - means[:, None])
+            * (chains[:, lag:] - means[:, None])
+        ).sum(axis=1)
+        autocovariance[lag] = products.sum() / (n_chains * draws)
+    rho = 1.0 - (within - autocovariance) / variance
+    rho[0] = 1.0
+    pairs = []
+    for lag in range(0, draws - 1, 2):
+        total = rho[lag] + rho[lag + 1]
+        if total < 0.0:
+            break
+        pairs.append(total)
+    tau = -1.0 + 2.0 * float(np.sum(pairs))
+    tau = max(tau, 1.0 / np.log10(n_chains * draws))
+    return float(n_chains * draws / tau)
+
+
+def _bulk_ess(chains: npt.NDArray[np.float64]) -> float:
+    """Rank-normalised split-chain bulk effective sample size."""
+    values = np.asarray(chains, dtype=float)
+    if values.shape[0] < 2 or values.shape[1] < 4:
+        return float("nan")
+    return _ess_autocorr(_rank_normalise(_split_chains(values)))
+
+
+def _tail_ess(chains: npt.NDArray[np.float64]) -> float:
+    """Smallest effective sample size of the 5% and 95% tail indicators."""
+    values = np.asarray(chains, dtype=float)
+    if values.shape[0] < 2 or values.shape[1] < 4:
+        return float("nan")
+    flat = values.reshape(-1)
+    estimates = []
+    for quantile in (0.05, 0.95):
+        threshold = float(np.quantile(flat, quantile))
+        indicator = (values <= threshold).astype(float)
+        estimates.append(_ess_autocorr(indicator))
+    finite = [value for value in estimates if np.isfinite(value)]
+    return float(min(finite)) if finite else float("nan")
+
+
+def _finite_extreme(values: t.List[float], largest: bool) -> float:
+    """Max or min over the finite entries, ``nan`` when there are none."""
+    finite = [value for value in values if np.isfinite(value)]
+    if not finite:
+        return float("nan")
+    return float(max(finite) if largest else min(finite))
+
+
+def _nuts_diagnostics(
+    chains: npt.NDArray[np.float64],
+    names: t.Sequence[str],
+    divergences: int,
+) -> t.Dict[str, t.Any]:
+    """Rank-normalised split R-hat, bulk/tail ESS and divergence count.
+
+    ``chains`` is ``(num_chains, num_draws, num_parameters)`` in parameter
+    space. The thresholds are the ones exojax's NUTS benchmark uses:
+    ``R-hat < 1.01``, bulk ESS at least 400, at least four chains and no
+    divergent transitions.
+    """
+    values = np.asarray(chains, dtype=float)
+    n_chains, n_draws, n_parameters = values.shape
+    per_parameter: t.Dict[str, t.Dict[str, float]] = {}
+    for index in range(n_parameters):
+        parameter = values[:, :, index]
+        per_parameter[str(names[index])] = {
+            "rhat": _rank_rhat(parameter),
+            "ess_bulk": _bulk_ess(parameter),
+            "ess_tail": _tail_ess(parameter),
+        }
+    rhats = [record["rhat"] for record in per_parameter.values()]
+    bulks = [record["ess_bulk"] for record in per_parameter.values()]
+    tails = [record["ess_tail"] for record in per_parameter.values()]
+    max_rhat = _finite_extreme(rhats, largest=True)
+    min_bulk = _finite_extreme(bulks, largest=False)
+    min_tail = _finite_extreme(tails, largest=False)
+    failing = [
+        name
+        for name, record in per_parameter.items()
+        if not (np.isfinite(record["rhat"]) and record["rhat"] < _NUTS_MAX_RHAT)
+        or not (
+            np.isfinite(record["ess_bulk"])
+            and record["ess_bulk"] >= _NUTS_MIN_ESS
+        )
+    ]
+    passed = (
+        n_chains >= _NUTS_MIN_CHAINS
+        and np.isfinite(max_rhat)
+        and max_rhat < _NUTS_MAX_RHAT
+        and np.isfinite(min_bulk)
+        and min_bulk >= _NUTS_MIN_ESS
+        and int(divergences) == 0
+        and not failing
+    )
+    return {
+        "max_rhat": max_rhat,
+        "min_ess_bulk": min_bulk,
+        "min_ess_tail": min_tail,
+        "divergences": int(divergences),
+        "num_chains": int(n_chains),
+        "num_draws": int(n_draws),
+        "passed": bool(passed),
+        "failing_parameters": failing,
+        "per_parameter": per_parameter,
+    }
 
 
 def _as_bool(value: t.Any) -> bool:
@@ -549,6 +823,7 @@ class LaplaceOptimizer(Optimizer):
         device: t.Optional[str] = None,
         sigma_fraction: t.Optional[float] = 0.02,
         sampler: t.Optional[str] = "laplace",
+        nuts_backend: t.Optional[str] = "auto",
         n_starts: t.Optional[int] = 1,
         start_scale: t.Optional[float] = 0.5,
         smc_modes: t.Optional[int] = 1,
@@ -644,17 +919,19 @@ class LaplaceOptimizer(Optimizer):
             inverse.
 
         prior_dominated_sigma:
-            How far a parameter's *data* error bar has to exceed its prior
-            standard deviation before the sampler treats it as prior dominated
-            (default 3; ``None`` or 0 disables). The data curvature is the
-            Hessian of the negative log likelihood at the mode minus the
-            prior-and-Jacobian curvature, so only the observation is tested. A
-            prior-dominated direction has a posterior equal to the prior, but
-            the clipped Laplace covariance can still be far narrower than the
-            prior there, which stretches the whitened target and lengthens
-            every trajectory. Such a direction is whitened with the prior's own
-            variance in ``u`` (the logistic ``pi^2/3``) instead. The sampler's
-            target is unchanged: it already samples the prior there.
+            How far the *data* error bar along a posterior direction has to
+            exceed the prior standard deviation before the sampler treats that
+            direction as prior dominated (default 3; ``None`` or 0 disables).
+            The data curvature is the Hessian of the negative log posterior at
+            the mode minus its prior-and-Jacobian part, and it is diagonalised:
+            the flatness that defines a retrieval is a degeneracy, a
+            combination of parameters the data leave free, so a coordinate test
+            misses it. A prior-dominated direction has a posterior equal to the
+            prior, but the clipped Laplace covariance can still be far narrower
+            than the prior there, which stretches the whitened target and
+            lengthens every trajectory. Such a direction is whitened with the
+            prior's own variance in ``u`` (the logistic ``pi^2/3``) instead. The
+            sampler's target is unchanged: it already samples the prior there.
 
         seed:
             Seed for the posterior draws, so a retrieval is reproducible
@@ -699,6 +976,15 @@ class LaplaceOptimizer(Optimizer):
             tail-index check (``k-hat <= 0.7``); a proposal whose largest
             weights decide the answer is tempered instead. It requires
             ``blackjax >= 1.7``.
+
+        nuts_backend:
+            Which implementation runs the ``nuts`` sampler. ``numpyro`` uses
+            :class:`numpyro.infer.NUTS`, the maintained sampler exojax also
+            uses: it vectorises the chains and its window adaptation is the one
+            the wider JAX community tests. ``blackjax`` uses the in-tree
+            implementation. ``auto`` (default) picks NumPyro when it is
+            importable and falls back to blackjax otherwise. NumPyro is an
+            optional dependency: install it with ``pip install numpyro``.
 
         n_starts:
             Number of independent starting points for the mode search. Each
@@ -941,6 +1227,12 @@ class LaplaceOptimizer(Optimizer):
         if self.sampler not in ("laplace", "nuts", "smc"):
             raise ValueError(
                 f"Unknown sampler {sampler!r}; use 'laplace', 'nuts' or 'smc'"
+            )
+        self.nuts_backend = str(nuts_backend).lower()
+        if self.nuts_backend not in ("auto", "numpyro", "blackjax"):
+            raise ValueError(
+                f"Unknown nuts_backend {nuts_backend!r}; use 'auto', "
+                "'numpyro' or 'blackjax'"
             )
         self.n_starts = max(1, int(n_starts))
         self.start_scale = float(start_scale)
@@ -1723,7 +2015,17 @@ class LaplaceOptimizer(Optimizer):
             # The launcher is a pure function, so choosing the best start on the
             # host costs one gather instead of a second compiled reduction.
             scores_np = np.asarray(scores_all)
-            best = int(np.argmin(scores_np))
+            # A start that ended with its gradient at the clip is sitting on a
+            # kink, not a mode; it can still have the lowest objective and be
+            # chosen as the proposal centre, which is how a stalled start can
+            # win over the converged one. Such starts are only used when every
+            # start is clipped.
+            norms_np = np.asarray(gradient_norms_all, dtype=float)
+            unclipped = norms_np < 0.99 * _GRADIENT_CLIP
+            candidates = np.flatnonzero(unclipped)
+            if candidates.size == 0:
+                candidates = np.arange(scores_np.size)
+            best = int(candidates[np.argmin(scores_np[candidates])])
             u_map = u_maps_all[best]
             if states_all is None or bool(use_adam[best]):
                 # The L-BFGS history belongs to the L-BFGS point; an Adam point
@@ -3343,12 +3645,7 @@ class LaplaceOptimizer(Optimizer):
 
         def log_ess(values: npt.NDArray[np.float64]) -> float:
             """Effective sample size of an array of unnormalised log weights."""
-            return float(
-                np.exp(
-                    2.0 * scipy_special.logsumexp(values)
-                    - scipy_special.logsumexp(2.0 * values)
-                )
-            )
+            return _effective_sample_size(values)
 
         def likelihood_of(
             global_positions: npt.NDArray[np.float64],
@@ -3387,30 +3684,12 @@ class LaplaceOptimizer(Optimizer):
             target: float,
             max_delta: float,
         ) -> float:
-            """Tempering increment that leaves ``target`` particles effective."""
-            target_log = np.log(target * particles_count)
+            """Tempering increment that keeps ``target`` of the particles effective.
 
-            def objective(delta: float) -> float:
-                # ``_tempered_log_weights`` gives ``0 * -inf = 0`` at
-                # ``delta = 0`` and keeps ``-inf`` above it, so a particle of
-                # zero density does not poison the ESS.
-                return (
-                    log_ess(_tempered_log_weights(delta, log_likelihood))
-                    - target_log
-                )
-
-            if objective(max_delta) >= 0.0:
-                return max_delta
-            if objective(0.0) <= 0.0:
-                return 0.0
-            low, high = 0.0, max_delta
-            for _ in range(60):
-                middle = 0.5 * (low + high)
-                if objective(middle) > 0.0:
-                    low = middle
-                else:
-                    high = middle
-            return low
+            ``target`` is a *fraction*, not a count; the solver compares the
+            tempered ESS with ``target * N`` in log space.
+            """
+            return _tempering_increment(log_likelihood, target, max_delta)
 
         raw_hmc = hmc_kernel.build_kernel()
         metric_np = np.asarray(covariance_np, dtype=float)
@@ -3524,6 +3803,7 @@ class LaplaceOptimizer(Optimizer):
         log_z_variance = float(log_evidence_variance)
         stage = 0
         accepted = 0.0
+        warned_accept = False
         ess_value = log_ess(log_weights)
         log_step = np.log(self.smc_step_size)
         log_step_bar = log_step
@@ -3620,6 +3900,17 @@ class LaplaceOptimizer(Optimizer):
                     float(jnp.mean(local_acceptance)) * chunk, op=MPI.SUM
                 )
             ) / particles_count
+            if not warned_accept and accepted < 0.01 and rank == 0:
+                warned_accept = True
+                self.warning(
+                    "SMC: stage %d moved almost none of the particles "
+                    "(acceptance %.3f at step size %.3g); the HMC metric does "
+                    "not match the tempered target, so the population is not "
+                    "being rejuvenated",
+                    stage,
+                    accepted,
+                    float(np.exp(log_step)),
+                )
 
             step_number = float(stage)
             eta = 1.0 / (step_number + t0)
@@ -3882,6 +4173,97 @@ class LaplaceOptimizer(Optimizer):
         variance_scale: float,
         transform_of: t.Callable[[Array], Array],
     ) -> npt.NDArray[np.float64]:
+        """Draw posterior samples with the selected NUTS backend.
+
+        ``numpyro`` uses the maintained :class:`numpyro.infer.NUTS`, ``blackjax``
+        the in-tree implementation. ``auto`` prefers NumPyro when it is
+        installed. Both backends run in the same whitened coordinates, return
+        the same flattened samples, and write the same diagnostics, so the rest
+        of the optimiser does not know which one ran.
+        """
+        if self.nuts_backend == "blackjax":
+            return self._run_nuts_blackjax(
+                objective, u_map, covariance, variance_scale, transform_of
+            )
+        if self.nuts_backend == "numpyro":
+            return self._run_nuts_numpyro(
+                objective, u_map, covariance, variance_scale, transform_of
+            )
+        try:
+            import numpyro  # noqa: F401
+        except ImportError:
+            self.warning(
+                "NUTS: numpyro is not installed, so the run uses blackjax; "
+                "`pip install numpyro` selects the maintained sampler"
+            )
+            return self._run_nuts_blackjax(
+                objective, u_map, covariance, variance_scale, transform_of
+            )
+        return self._run_nuts_numpyro(
+            objective, u_map, covariance, variance_scale, transform_of
+        )
+
+    def _nuts_finish(
+        self,
+        v_chains: Array,
+        u_map: Array,
+        factor: Array,
+        transform_of: t.Callable[[Array], Array],
+        divergences: int,
+        backend: str,
+    ) -> npt.NDArray[np.float64]:
+        """Turn whitened chains into parameter draws and report convergence."""
+        from taurex.mpi import allgather
+        from taurex.mpi import get_rank
+
+        positions_chains = u_map[None, None, :] + v_chains @ factor.T
+        theta_chains = np.asarray(transform_of(positions_chains))
+        local_chains = theta_chains[..., : self._n_physical]
+        pieces = allgather(local_chains)
+        all_chains = (
+            np.concatenate(pieces, axis=0) if len(pieces) > 1 else pieces[0]
+        )
+        gathered = allgather(np.asarray([divergences], dtype=np.int64))
+        total_divergences = int(sum(int(value[0]) for value in gathered))
+        diagnostics = _nuts_diagnostics(
+            all_chains,
+            self.fit_names[: self._n_physical],
+            total_divergences,
+        )
+        self._nuts_parameters["backend"] = backend
+        self._nuts_parameters["diagnostics"] = diagnostics
+        rank = get_rank()
+        if rank == 0:
+            self.info(
+                "NUTS (%s): convergence over %d chains x %d draws: max R-hat "
+                "%.3f, min bulk ESS %.0f, min tail ESS %.0f, %d divergent",
+                backend,
+                diagnostics["num_chains"],
+                diagnostics["num_draws"],
+                diagnostics["max_rhat"],
+                diagnostics["min_ess_bulk"],
+                diagnostics["min_ess_tail"],
+                diagnostics["divergences"],
+            )
+        if not diagnostics["passed"] and rank == 0:
+            self.warning(
+                "NUTS (%s): convergence not established (%s); the draws "
+                "should not be read as a converged posterior",
+                backend,
+                ", ".join(diagnostics["failing_parameters"])
+                if diagnostics["failing_parameters"]
+                else "few chains, low ESS, or divergent transitions",
+            )
+        return all_chains.reshape(-1, self._n_physical)
+
+    def _run_nuts_blackjax(
+        self,
+        objective: t.Callable[[Array], Array],
+        u_map: Array,
+        covariance: Array,
+        variance_scale: float,
+        transform_of: t.Callable[[Array], Array],
+    ) -> npt.NDArray[np.float64]:
         """Draw exact posterior samples with the No-U-Turn Sampler.
 
         The mode found by L-BFGS is the starting point and the Laplace
@@ -3916,7 +4298,6 @@ class LaplaceOptimizer(Optimizer):
         """
         import blackjax
 
-        from taurex.mpi import allgather
         from taurex.mpi import get_rank
         from taurex.mpi import nprocs
 
@@ -3952,47 +4333,6 @@ class LaplaceOptimizer(Optimizer):
         key = jax.random.PRNGKey(0 if self.seed is None else int(self.seed))
         key, warmup_key, sample_key = jax.random.split(key, 3)
 
-        # In the whitened space the target is close to a standard normal, so a
-        # short adaptation only has to fine tune the step size rather than
-        # discover a wildly anisotropic geometry. This is where the Laplace
-        # covariance pays off a second time.
-        warmup_doublings = min(self.max_num_doublings, 6)
-        warmup = blackjax.window_adaptation(
-            blackjax.nuts,
-            logdensity_v,
-            is_mass_matrix_diagonal=not self.dense_mass_matrix,
-            max_num_doublings=warmup_doublings,
-        )
-        self.info(
-            "NUTS: adapting the step size over %d warm-up steps, at most %d "
-            "leapfrog doublings in the warm-up",
-            self.num_warmup,
-            warmup_doublings,
-        )
-        (state, parameters), _ = warmup.run(
-            warmup_key,
-            jnp.zeros(dimension, dtype=covariance_u.dtype),
-            num_steps=self.num_warmup,
-        )
-        self._nuts_parameters = {
-            "step_size": float(parameters["step_size"]),
-            "inverse_mass_matrix": np.asarray(parameters["inverse_mass_matrix"]).copy(),
-            "max_num_doublings": self.max_num_doublings,
-            "dense_mass_matrix": self.dense_mass_matrix,
-        }
-        algorithm = blackjax.nuts(
-            logdensity_v,
-            # The window adaptation returns every algorithm parameter,
-            # including the trajectory budget it was given, so it has to be
-            # filtered out before being passed alongside the explicit one.
-            **{
-                name: value
-                for name, value in parameters.items()
-                if name != "max_num_doublings"
-            },
-            max_num_doublings=self.max_num_doublings,
-        )
-
         steps_per_chain = max(1, self.num_samples // self.num_chains)
         # Split the chains over the MPI ranks. Each rank is a JAX process on its
         # own node, so this is what turns a second node into half the wall time
@@ -4005,15 +4345,83 @@ class LaplaceOptimizer(Optimizer):
         ]
         chains_here = counts[rank]
         chain_offset = sum(counts[:rank])
+
+        # In the whitened space the target is close to a standard normal, so a
+        # short adaptation only has to fine tune the step size rather than
+        # discover a wildly anisotropic geometry. This is where the Laplace
+        # covariance pays off a second time. The warm-up runs every chain at
+        # once under ``jax.vmap`` (as NumPyro does), so the chains adapt
+        # independent step sizes and start from independent points instead of
+        # being identical copies of one adaptation.
+        warmup_doublings = min(self.max_num_doublings, 6)
+        warmup = blackjax.window_adaptation(
+            blackjax.nuts,
+            logdensity_v,
+            is_mass_matrix_diagonal=not self.dense_mass_matrix,
+            max_num_doublings=warmup_doublings,
+        )
+        self.info(
+            "NUTS: adapting %d chains over %d warm-up steps each, at most %d "
+            "leapfrog doublings",
+            chains_here,
+            self.num_warmup,
+            warmup_doublings,
+        )
+        warmup_keys = jax.random.split(warmup_key, self.num_chains)[
+            chain_offset : chain_offset + chains_here
+        ]
+        init_keys = jax.vmap(lambda k: jax.random.fold_in(k, 1))(warmup_keys)
+        starts = jax.vmap(
+            lambda k: jax.random.normal(
+                k, (dimension,), dtype=covariance_u.dtype
+            )
+        )(init_keys) * _NUTS_INIT_SCALE
+        if chain_offset == 0:
+            # Keep one chain at the mode: a safe reference even if the whitening
+            # is wrong, while the others give the diagnostics independent starts.
+            starts = starts.at[0].set(0.0)
+        (states, parameters), _ = jax.vmap(
+            lambda chain_key, start: warmup.run(
+                chain_key, start, num_steps=self.num_warmup
+            )
+        )(warmup_keys, starts)
+        step_sizes = np.asarray(parameters["step_size"], dtype=float)
+        mass = np.asarray(parameters["inverse_mass_matrix"], dtype=float)
+        # One kernel parameter set is shared by every chain, so the per-chain
+        # adaptations are pooled. In the whitened space they differ only in the
+        # step size; the pooled value is the one to report and reuse.
+        step_size = float(np.mean(step_sizes))
+        inverse_mass = mass.mean(axis=0)
+        if inverse_mass.ndim == 2:
+            inverse_mass = 0.5 * (inverse_mass + inverse_mass.T)
+        self._nuts_parameters = {
+            "step_size": step_size,
+            "step_size_spread": (
+                float(np.min(step_sizes)),
+                float(np.max(step_sizes)),
+            ),
+            "inverse_mass_matrix": np.asarray(inverse_mass).copy(),
+            "max_num_doublings": self.max_num_doublings,
+            "dense_mass_matrix": self.dense_mass_matrix,
+        }
+        algorithm = blackjax.nuts(
+            logdensity_v,
+            step_size=jnp.asarray(step_size, dtype=covariance_u.dtype),
+            inverse_mass_matrix=jnp.asarray(
+                inverse_mass, dtype=covariance_u.dtype
+            ),
+            max_num_doublings=self.max_num_doublings,
+        )
         self.info(
             "NUTS: %d chains x %d steps over %d rank(s) (%d here), step size "
-            "%.3g after %d warm-up steps, at most %d leapfrog steps per draw",
+            "%.3g (per-chain %.3g-%.3g), at most %d leapfrog steps per draw",
             self.num_chains,
             steps_per_chain,
             ranks,
             chains_here,
-            self._nuts_parameters["step_size"],
-            self.num_warmup,
+            step_size,
+            float(np.min(step_sizes)),
+            float(np.max(step_sizes)),
             2**self.max_num_doublings,
         )
         chain_keys = jax.random.split(sample_key, self.num_chains)[
@@ -4023,38 +4431,36 @@ class LaplaceOptimizer(Optimizer):
 
         def run_block(
             states: t.Any, keys: t.Any
-        ) -> t.Tuple[t.Any, t.Tuple[Array, Array]]:
+        ) -> t.Tuple[t.Any, t.Tuple[Array, Array, Array]]:
             """Advance every chain by ``keys.shape[1]`` steps in one program.
 
             The steps of a block are scanned inside a single compiled call, so
             the block boundary costs a compilation and no python work per step.
             Besides the positions, the number of leapfrog steps each draw took
             is returned: that is the count of gradient evaluations, which is
-            what a NUTS draw actually costs.
+            what a NUTS draw actually costs. The divergence flag is returned
+            for the same reason: a divergent transition is the one diagnostic
+            that says the sampler missed a steep part of the posterior.
             """
 
             def one_chain(
                 current: t.Any, chain_keys: Array
-            ) -> t.Tuple[t.Any, t.Tuple[Array, Array]]:
+            ) -> t.Tuple[t.Any, t.Tuple[Array, Array, Array]]:
                 def one_step(
                     current: t.Any, step_key: Array
-                ) -> t.Tuple[t.Any, t.Tuple[Array, Array]]:
+                ) -> t.Tuple[t.Any, t.Tuple[Array, Array, Array]]:
                     current, info = algorithm.step(step_key, current)
-                    return current, (current.position, info.num_integration_steps)
+                    return current, (
+                        current.position,
+                        info.num_integration_steps,
+                        info.is_divergent,
+                    )
 
                 return jax.lax.scan(one_step, current, chain_keys)
 
             return jax.vmap(one_chain)(states, keys)
 
         run_block = jax.jit(run_block)
-        # Every chain starts from the state the warm-up stopped at; the keys
-        # below are the only thing that differs between them.
-        states = jax.tree_util.tree_map(
-            lambda leaf: jnp.broadcast_to(
-                jnp.asarray(leaf), (chains_here,) + jnp.shape(leaf)
-            ),
-            state,
-        )
         # The run is split into blocks only so that progress can be reported:
         # each block is a compiled scan over its own steps and all chains, so
         # the sampled sequence is the same as one long scan and nothing runs
@@ -4067,19 +4473,23 @@ class LaplaceOptimizer(Optimizer):
         per_step: t.Optional[float] = None
         blocks: t.List[Array] = []
         leapfrogs = 0
+        divergences = 0
         warned = False
         done = 0
         started = time.perf_counter()
         while done < steps_per_chain:
             size = min(block, steps_per_chain - done)
             call_started = time.perf_counter()
-            states, (block_positions, block_leapfrogs) = run_block(
-                states, step_keys[:, done : done + size]
-            )
+            states, (
+                block_positions,
+                block_leapfrogs,
+                block_divergent,
+            ) = run_block(states, step_keys[:, done : done + size])
             # Waiting here is what makes the timing below meaningful; the
             # positions are needed anyway, so it costs nothing extra.
             blocks.append(jax.block_until_ready(block_positions))
             leapfrogs += int(np.asarray(block_leapfrogs).sum())
+            divergences += int(np.asarray(block_divergent).sum())
             done += size
             call_time = time.perf_counter() - call_started
             if per_step is None:
@@ -4120,7 +4530,7 @@ class LaplaceOptimizer(Optimizer):
                 time.perf_counter() - started,
                 (steps_per_chain - done) * per_step,
             )
-        positions_v = jnp.concatenate(blocks, axis=1).reshape(-1, dimension)
+        positions_v_chains = jnp.concatenate(blocks, axis=1)
         self.info(
             "NUTS: finished %d draws on this rank in %.0f s, %.0f gradient "
             "evaluations per draw",
@@ -4128,13 +4538,159 @@ class LaplaceOptimizer(Optimizer):
             time.perf_counter() - started,
             leapfrogs / max(done * chains_here, 1),
         )
-        positions = u_map[None, :] + positions_v @ factor.T
-        theta = transform_of(positions)
-        local = np.asarray(theta[:, : self._n_physical]).copy()
-        pieces = allgather(local)
-        if len(pieces) > 1:
-            return np.concatenate(pieces, axis=0)
-        return pieces[0]
+        return self._nuts_finish(
+            positions_v_chains,
+            u_map,
+            factor,
+            transform_of,
+            divergences,
+            "blackjax",
+        )
+
+    def _run_nuts_numpyro(
+        self,
+        objective: t.Callable[[Array], Array],
+        u_map: Array,
+        covariance: Array,
+        variance_scale: float,
+        transform_of: t.Callable[[Array], Array],
+    ) -> npt.NDArray[np.float64]:
+        """Run NumPyro's NUTS in the same whitened coordinates as blackjax.
+
+        NumPyro's sampler is the maintained implementation exojax uses. The
+        model is an improper-uniform draw in ``v`` plus the existing log
+        density mapped through ``u = u_map + factor @ v``, so no prior is
+        applied twice and the target is exactly the one the other backend
+        samples. ``MCMC`` vectorises the chains, so the window adaptation
+        adapts every chain at once instead of copying one adaptation.
+        """
+        try:
+            import numpyro
+            import numpyro.distributions as dist
+            from numpyro.distributions import constraints
+            from numpyro.infer import MCMC, NUTS
+        except ImportError as error:
+            raise ImportError(
+                "the numpyro NUTS backend needs numpyro; install it with "
+                "`pip install numpyro`, or set nuts_backend = blackjax"
+            ) from error
+
+        from taurex.mpi import get_rank
+        from taurex.mpi import nprocs
+
+        ranks = nprocs()
+        rank = get_rank()
+        dimension = u_map.shape[0]
+        covariance_u = covariance * variance_scale
+        eigenvalues = np.linalg.eigvalsh(np.asarray(covariance_u, dtype=float))
+        self.info(
+            "NUTS (numpyro): Laplace whitening spans %.2e to %.2e in u",
+            float(eigenvalues[0]),
+            float(eigenvalues[-1]),
+        )
+        factor = jnp.linalg.cholesky(covariance_u)
+        map_j = jnp.asarray(u_map)
+
+        def model() -> None:
+            v = numpyro.sample(
+                "v",
+                dist.ImproperUniform(
+                    constraints.real_vector, (), (dimension,)
+                ),
+            )
+            numpyro.factor("log_density", -objective(map_j + factor @ v))
+
+        steps_per_chain = max(1, self.num_samples // self.num_chains)
+        counts = [
+            self.num_chains // ranks + (1 if r < self.num_chains % ranks else 0)
+            for r in range(ranks)
+        ]
+        chains_here = counts[rank]
+        chain_offset = sum(counts[:rank])
+        key = jax.random.PRNGKey(0 if self.seed is None else int(self.seed))
+        key, run_key = jax.random.split(key)
+        run_key = jax.random.fold_in(run_key, rank)
+        warmup_keys = jax.random.split(key, self.num_chains)[
+            chain_offset : chain_offset + chains_here
+        ]
+        starts = jax.vmap(
+            lambda k: jax.random.normal(
+                k, (dimension,), dtype=covariance_u.dtype
+            )
+        )(warmup_keys) * _NUTS_INIT_SCALE
+        if chain_offset == 0:
+            starts = starts.at[0].set(0.0)
+        # A single chain must be handed to NumPyro without a leading chain axis
+        # and cannot use the vectorised method: it would treat the axis as an
+        # event dimension and fail the matrix product inside the model.
+        if chains_here == 1:
+            init_params = {"v": starts[0]}
+            chain_method = "sequential"
+        else:
+            init_params = {"v": starts}
+            chain_method = "vectorized"
+        self.info(
+            "NUTS (numpyro): %d chains x %d draws on this rank, %d warm-up "
+            "steps each, max tree depth %d",
+            chains_here,
+            steps_per_chain,
+            self.num_warmup,
+            self.max_num_doublings,
+        )
+        sampler = MCMC(
+            NUTS(
+                model,
+                max_tree_depth=self.max_num_doublings,
+                dense_mass=bool(self.dense_mass_matrix),
+            ),
+            num_warmup=self.num_warmup,
+            num_samples=steps_per_chain,
+            num_chains=chains_here,
+            chain_method=chain_method,
+            progress_bar=False,
+        )
+        started = time.perf_counter()
+        sampler.run(
+            run_key,
+            init_params=init_params,
+            extra_fields=("diverging", "num_steps", "accept_prob"),
+        )
+        samples = np.asarray(
+            jax.block_until_ready(
+                sampler.get_samples(group_by_chain=True)["v"]
+            )
+        )
+        # ``get_samples(group_by_chain=True)`` gains a singleton chain axis for
+        # ``chain_method='vectorized'`` with one chain; reshape to the contract
+        # every branch below expects.
+        samples = samples.reshape(chains_here, steps_per_chain, dimension)
+        extra = sampler.get_extra_fields(group_by_chain=True)
+        divergences = int(np.asarray(extra["diverging"]).sum())
+        accept = float(np.mean(np.asarray(extra["accept_prob"])))
+        integration = float(np.mean(np.asarray(extra["num_steps"])))
+        self._nuts_parameters = {
+            "backend": "numpyro",
+            "accept_prob": accept,
+            "integration_steps": integration,
+            "max_num_doublings": self.max_num_doublings,
+            "num_warmup": self.num_warmup,
+            "num_chains": self.num_chains,
+        }
+        self.info(
+            "NUTS (numpyro): finished in %.0f s on this rank, mean acceptance "
+            "%.2f, mean %.0f integration steps per draw",
+            time.perf_counter() - started,
+            accept,
+            integration,
+        )
+        return self._nuts_finish(
+            jnp.asarray(samples),
+            map_j,
+            factor,
+            transform_of,
+            divergences,
+            "numpyro",
+        )
 
     def generate_profiles(
         self,
@@ -4580,103 +5136,27 @@ class LaplaceOptimizer(Optimizer):
         covariance = 0.5 * (covariance + covariance.T)
         return covariance, 1.0 / largest
 
-    @staticmethod
-    def _prior_dominated(
-        full_hessian: npt.NDArray[np.float64],
-        prior_hessian: npt.NDArray[np.float64],
-        n_physical: int,
-        sigma: float,
-    ) -> npt.NDArray[np.bool_]:
-        """Coordinates whose data curvature is negligible against the prior.
-
-        ``full_hessian`` and ``prior_hessian`` are the Hessians of the full
-        negative log posterior in ``u`` and of its prior-and-Jacobian part.
-        Their difference is the data curvature, and ``1 / sqrt(curvature)`` is
-        the local data error bar in ``u``. The prior in ``u`` of a bounded
-        parameter is the logistic density, whose standard deviation is
-        ``pi / sqrt(3)``. A coordinate is prior dominated when the data error
-        bar is ``sigma`` times that, because the data then adds less than
-        ``1 / sigma**2`` of the prior precision and the posterior there is the
-        prior to within that much.
-
-        Parameters
-        ----------
-        full_hessian:
-            Hessian of the negative log posterior in ``u``, Jacobian included
-
-        prior_hessian:
-            Hessian of the negative log prior in ``u``, Jacobian included
-
-        n_physical:
-            Number of physical parameters; the jitter coordinate is never
-            treated as prior dominated
-
-        sigma:
-            Data-to-prior standard deviation ratio at which a coordinate counts
-            as prior dominated
-
-        Returns
-        -------
-        :obj:`numpy.ndarray`
-            Boolean mask of length ``n_physical``
-        """
-        full = np.asarray(full_hessian, dtype=float)
-        prior = np.asarray(prior_hessian, dtype=float)
-        curvature = np.diag(full - prior)[:n_physical]
-        safe = np.where(curvature > 0.0, curvature, 1.0)
-        data_error = 1.0 / np.sqrt(safe)
-        prior_error = np.sqrt(np.pi**2 / 3.0)
-        return (curvature <= 0.0) | (data_error >= sigma * prior_error)
-
-    @staticmethod
-    def _prior_scale_covariance(
-        covariance_u: npt.NDArray[np.float64],
-        mask: npt.NDArray[np.bool_],
-    ) -> npt.NDArray[np.float64]:
-        """Give the prior-dominated coordinates the prior's own variance.
-
-        The sampler target is unchanged: those coordinates are already sampled
-        from their prior. Only the whitening and the SMC proposal use this
-        covariance, and a coordinate whose data curvature was replaced by the
-        clipped floor can be orders of magnitude narrower than its prior, which
-        stretches the whitened target and lengthens every trajectory. The prior
-        is independent across coordinates, so the correlations with the rest are
-        dropped.
-
-        Parameters
-        ----------
-        covariance_u:
-            Covariance in ``u`` space
-
-        mask:
-            Coordinates to replace
-
-        Returns
-        -------
-        :obj:`numpy.ndarray`
-            Covariance with those coordinates at the prior scale
-        """
-        covariance = np.array(covariance_u, dtype=float, copy=True)
-        if not np.any(mask):
-            return covariance
-        indices = np.flatnonzero(mask)
-        covariance[indices, :] = 0.0
-        covariance[:, indices] = 0.0
-        covariance[indices, indices] = np.pi**2 / 3.0
-        return 0.5 * (covariance + covariance.T)
-
     def _adjust_for_prior_dominated(
         self,
         full_hessian: npt.NDArray[np.float64],
         prior_hessian: npt.NDArray[np.float64],
         covariance_u: npt.NDArray[np.float64],
     ) -> npt.NDArray[np.float64]:
-        """Reset the prior-dominated coordinates of a covariance.
+        """Reset the prior-dominated *directions* of a covariance.
+
+        The flat part of a retrieval posterior is a degeneracy: a combination
+        of parameters the data leave unconstrained, not one coordinate at a
+        time. Testing coordinates individually misses it, because every
+        coordinate of the combination looks constrained, and it can flag a
+        coordinate the data does constrain. The data curvature
+        ``full - prior`` is therefore diagonalised, and a direction whose data
+        error bar is ``sigma`` prior standard deviations wide is given the
+        prior's own variance along that direction.
 
         Parameters
         ----------
         full_hessian:
-            Hessian of the negative log posterior in ``u``
+            Hessian of the negative log posterior in ``u``, Jacobian included
 
         prior_hessian:
             Hessian of its prior-and-Jacobian part
@@ -4687,30 +5167,58 @@ class LaplaceOptimizer(Optimizer):
         Returns
         -------
         :obj:`numpy.ndarray`
-            The covariance, with the prior-dominated coordinates replaced
+            The covariance, with the prior-dominated directions at the prior
+            scale
         """
         if not self.prior_dominated_sigma:
             return covariance_u
-        mask = self._prior_dominated(
-            full_hessian,
-            prior_hessian,
-            self._n_physical,
-            self.prior_dominated_sigma,
+        full = np.asarray(full_hessian, dtype=float)
+        prior = np.asarray(prior_hessian, dtype=float)
+        covariance = np.asarray(covariance_u, dtype=float)
+        n_physical = self._n_physical
+        data = full - prior
+        data = 0.5 * (data + data.T)
+        # The jitter's prior is not the logistic one, so it is not part of the
+        # subspace and its coordinate is left untouched.
+        block = data[:n_physical, :n_physical]
+        block = 0.5 * (block + block.T)
+        values, vectors = np.linalg.eigh(block)
+        # ``1 / sqrt(value)`` is the data error bar along that eigenvector, and
+        # the prior's is ``pi / sqrt(3)`` along every direction. The data adds
+        # less than ``1 / sigma**2`` of the prior precision when
+        # ``value < 3 / (sigma**2 * pi**2)``.
+        threshold = 3.0 / (self.prior_dominated_sigma**2 * np.pi**2)
+        flat = (values <= 0.0) | (values < threshold)
+        count = int(np.count_nonzero(flat))
+        if count == 0:
+            return covariance
+        basis = vectors[:, flat]
+        # ``P`` projects onto the flat subspace in the full ``u`` space; the
+        # flat block of the covariance is replaced by the prior's variance and
+        # the data-constrained block and the cross terms are left alone.
+        projector = np.zeros(covariance.shape, dtype=float)
+        projector[:n_physical, :n_physical] = basis @ basis.T
+        adjusted = (
+            covariance
+            - projector @ covariance @ projector
+            + (np.pi**2 / 3.0) * projector
         )
-        if not mask.any():
-            return covariance_u
-        indices = np.flatnonzero(mask)
+        adjusted = 0.5 * (adjusted + adjusted.T)
+        if not self._is_usable_covariance(adjusted):
+            return covariance
+        loading = np.sum(basis**2, axis=1)
+        named = np.argsort(-loading)[: max(1, min(count, 3))]
         self.info(
-            "Sampler: %d of %d parameters prior dominated (%s): the data adds "
-            "under %.2g of their prior precision, so their whitening uses the "
-            "prior scale; effective dimension %d",
-            int(indices.size),
-            self._n_physical,
-            ", ".join(self.fit_names[index] for index in indices),
+            "Sampler: %d of %d directions are prior dominated (%s carry them), "
+            "so their whitening uses the prior scale; the data adds under %.2g "
+            "of the prior precision there; effective dimension %d",
+            count,
+            n_physical,
+            ", ".join(self.fit_names[index] for index in named),
             1.0 / self.prior_dominated_sigma**2,
-            self._n_physical - int(indices.size),
+            n_physical - count,
         )
-        return self._prior_scale_covariance(np.asarray(covariance_u), mask)
+        return adjusted
 
     def _parameter_covariance(
         self,

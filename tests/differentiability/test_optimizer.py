@@ -6,6 +6,8 @@ fit converges to the right place. Adding noise then checks that the error bars
 the Laplace approximation reports actually bracket the truth.
 """
 
+import sys
+
 import numpy as np
 import pytest
 
@@ -585,27 +587,40 @@ def test_laplace_covariance_clips_an_unconstrained_direction():
     assert np.min(np.linalg.eigvalsh(covariance)) > 0.0
 
 
-def test_prior_dominated_coordinate_gets_the_prior_scale():
-    """A direction the data leaves flat is whitened with the prior variance.
+def test_prior_dominated_direction_gets_the_prior_scale(optimizer):
+    """A direction the data leave flat is whitened with the prior variance.
 
-    The data curvature is the full Hessian minus its prior-and-Jacobian part.
-    A coordinate whose data error bar is several prior standard deviations
-    wide has the prior as its posterior, so its whitening has to be the prior's
-    ``pi^2/3`` rather than a clipped-Hessian value that can be orders of
-    magnitude narrower and stretch every HMC trajectory.
+    The flatness that defines a retrieval is a degeneracy: the data constrain
+    ``a + b`` and leave ``a - b`` free. A coordinate test reports both
+    parameters as constrained and misses it, so the test is on the direction.
     """
-    prior = np.diag([0.5, 0.5])
-    # The first parameter is strongly constrained by the data, the second not.
-    full = prior + np.diag([100.0, 1e-6])
-    mask = LaplaceOptimizer._prior_dominated(full, prior, 2, 3.0)
-    assert mask.tolist() == [False, True]
+    optimizer._n_physical = 3
+    prior = 0.5 * np.eye(3)
+    constrained = np.array([1.0, 1.0, 0.0]) / np.sqrt(2.0)
+    data = 100.0 * np.outer(constrained, constrained)
+    full = prior + data
+    covariance = np.linalg.inv(full)
 
-    covariance = np.array([[1e-3, 2e-4], [2e-4, 1e-8]])
-    scaled = LaplaceOptimizer._prior_scale_covariance(covariance, mask)
-    assert scaled[0, 0] == pytest.approx(1e-3)
-    assert scaled[1, 1] == pytest.approx(np.pi**2 / 3.0)
-    assert scaled[0, 1] == pytest.approx(0.0)
-    np.testing.assert_allclose(scaled, scaled.T)
+    adjusted = optimizer._adjust_for_prior_dominated(full, prior, covariance)
+    flat = np.array([1.0, -1.0, 0.0]) / np.sqrt(2.0)
+    assert float(flat @ adjusted @ flat) == pytest.approx(np.pi**2 / 3.0)
+    # The constrained direction keeps the variance the data gave it.
+    assert float(constrained @ adjusted @ constrained) == pytest.approx(
+        float(constrained @ covariance @ constrained)
+    )
+
+
+def test_prior_dominated_coordinate_gets_the_prior_scale(optimizer):
+    """A flat coordinate is the degenerate direction along that axis."""
+    optimizer._n_physical = 3
+    prior = np.diag([0.5, 0.5, 0.5])
+    full = prior + np.diag([100.0, 1e-6, 100.0])
+    covariance = np.diag([1e-3, 1e-8, 1e-3])
+    adjusted = optimizer._adjust_for_prior_dominated(full, prior, covariance)
+    assert adjusted[0, 0] == pytest.approx(1e-3)
+    assert adjusted[1, 1] == pytest.approx(np.pi**2 / 3.0)
+    assert adjusted[2, 2] == pytest.approx(1e-3)
+    np.testing.assert_allclose(adjusted, adjusted.T)
 
 
 def test_prior_dominated_detection_can_be_disabled():
@@ -1231,6 +1246,33 @@ def test_smc_pilot_blends_the_covariance(taurex_model, observation):
     assert abs(float(optimizer._median[0]) - truth[0]) < 0.02
 
 
+def test_tempering_increment_keeps_the_target_ess():
+    """The increment targets ``target * N`` particles, not ``log(target * N)``.
+
+    Regression test for the sharded SMC solver: comparing the ESS (a count)
+    with ``log(target * N)`` made every stage target about five particles,
+    which collapsed the population and froze it.
+    """
+    from taurex.differentiability.optimizer import _effective_sample_size
+    from taurex.differentiability.optimizer import _tempering_increment
+
+    generator = np.random.default_rng(0)
+    values = generator.normal(0.0, 1.0, size=1024)
+    # A spread wide enough that the increment is small, as in a prior draw set.
+    log_like = -25.0 * (values - 3.0) ** 2
+    increment = _tempering_increment(log_like, 0.2, 0.5)
+    ess = _effective_sample_size(increment * log_like)
+    assert ess == pytest.approx(0.2 * log_like.size, rel=1e-2)
+
+
+def test_tempering_increment_takes_the_cap_for_a_flat_likelihood():
+    """A likelihood that does not depend on the particles keeps the ESS."""
+    from taurex.differentiability.optimizer import _tempering_increment
+
+    log_like = np.zeros(256)
+    assert _tempering_increment(log_like, 0.2, 0.5) == pytest.approx(0.5)
+
+
 def test_particle_metric_survives_a_collapsed_stage():
     """A stage that puts all of its weight on one particle is not a point.
 
@@ -1269,4 +1311,114 @@ def test_particle_metric_keeps_the_previous_metric_for_a_near_point():
     tight = np.zeros((50, 3)) + np.arange(50)[:, None] * 1e-9
     metric = LaplaceOptimizer._particle_metric(tight, None, previous)
     assert np.allclose(metric, previous)
+
+
+def test_nuts_diagnostics_pass_for_independent_chains():
+    """Independent chains have R-hat near one and a large ESS."""
+    from taurex.differentiability.optimizer import _nuts_diagnostics
+
+    generator = np.random.default_rng(0)
+    chains = generator.normal(size=(8, 500, 2))
+    report = _nuts_diagnostics(chains, ["a", "b"], 0)
+    assert report["max_rhat"] < 1.01
+    assert report["min_ess_bulk"] > 0.5 * chains.shape[0] * chains.shape[1]
+    assert report["passed"] is True
+
+
+def test_nuts_diagnostics_catch_a_shifted_chain():
+    """A chain stuck at the wrong location must fail the R-hat test."""
+    from taurex.differentiability.optimizer import _nuts_diagnostics
+
+    generator = np.random.default_rng(1)
+    chains = generator.normal(size=(4, 400, 1))
+    chains[0] += 5.0
+    report = _nuts_diagnostics(chains, ["a"], 0)
+    assert report["max_rhat"] > 1.05
+    assert report["passed"] is False
+    assert report["failing_parameters"] == ["a"]
+
+
+def test_nuts_diagnostics_fail_on_divergences():
+    """Even well mixed chains are reported as unconverged if they diverged."""
+    from taurex.differentiability.optimizer import _nuts_diagnostics
+
+    generator = np.random.default_rng(2)
+    chains = generator.normal(size=(6, 400, 1))
+    report = _nuts_diagnostics(chains, ["a"], 3)
+    assert report["divergences"] == 3
+    assert report["passed"] is False
+
+
+def test_bulk_ess_matches_a_known_ar1_process():
+    """The ESS estimator returns the AR(1) value ``N (1-phi)/(1+phi)``."""
+    from taurex.differentiability.optimizer import _bulk_ess
+
+    phi = 0.5
+    generator = np.random.default_rng(3)
+    n_chains, draws = 8, 4000
+    noise = generator.normal(size=(n_chains, draws))
+    chains = np.zeros_like(noise)
+    chains[:, 0] = noise[:, 0]
+    for step in range(1, draws):
+        chains[:, step] = phi * chains[:, step - 1] + noise[:, step]
+    expected = n_chains * draws * (1.0 - phi) / (1.0 + phi)
+    assert _bulk_ess(chains) == pytest.approx(expected, rel=0.15)
+
+
+def _record_nuts_backend(monkeypatch, calls):
+    """Replace both backends with recorders so the dispatcher is tested alone."""
+
+    def make(name):
+        def backend(self, *args, **kwargs):
+            calls.append(name)
+            return np.zeros((2, 1))
+
+        return backend
+
+    monkeypatch.setattr(
+        LaplaceOptimizer, "_run_nuts_blackjax", make("blackjax")
+    )
+    monkeypatch.setattr(
+        LaplaceOptimizer, "_run_nuts_numpyro", make("numpyro")
+    )
+
+
+def test_nuts_backend_blackjax_is_honoured(monkeypatch):
+    """An explicit blackjax choice never touches the NumPyro backend."""
+    calls = []
+    _record_nuts_backend(monkeypatch, calls)
+    optimizer = LaplaceOptimizer(sampler="nuts", nuts_backend="blackjax")
+    optimizer._run_nuts(lambda u: u, np.zeros(1), np.eye(1), 1.0, lambda u: u)
+    assert calls == ["blackjax"]
+
+
+def test_nuts_backend_numpyro_is_honoured(monkeypatch):
+    """An explicit numpyro choice must not fall back silently."""
+    pytest.importorskip("numpyro")
+    calls = []
+    _record_nuts_backend(monkeypatch, calls)
+    optimizer = LaplaceOptimizer(sampler="nuts", nuts_backend="numpyro")
+    optimizer._run_nuts(lambda u: u, np.zeros(1), np.eye(1), 1.0, lambda u: u)
+    assert calls == ["numpyro"]
+
+
+def test_nuts_backend_auto_prefers_numpyro(monkeypatch):
+    """``auto`` selects the maintained sampler when it is importable."""
+    pytest.importorskip("numpyro")
+    calls = []
+    _record_nuts_backend(monkeypatch, calls)
+    optimizer = LaplaceOptimizer(sampler="nuts", nuts_backend="auto")
+    optimizer._run_nuts(lambda u: u, np.zeros(1), np.eye(1), 1.0, lambda u: u)
+    assert calls == ["numpyro"]
+
+
+def test_nuts_backend_auto_falls_back_to_blackjax(monkeypatch):
+    """``auto`` still runs when NumPyro is absent instead of failing."""
+    calls = []
+    _record_nuts_backend(monkeypatch, calls)
+    # ``sys.modules[name] = None`` makes ``import name`` raise ImportError.
+    monkeypatch.setitem(sys.modules, "numpyro", None)
+    optimizer = LaplaceOptimizer(sampler="nuts", nuts_backend="auto")
+    optimizer._run_nuts(lambda u: u, np.zeros(1), np.eye(1), 1.0, lambda u: u)
+    assert calls == ["blackjax"]
 

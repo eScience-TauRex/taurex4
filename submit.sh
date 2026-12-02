@@ -5,18 +5,18 @@
 #   ./submit.sh <nodes> <ranks-per-node> <resolution-k> [branch] [solver]
 #
 #   nodes             nodes to allocate
-#   ranks-per-node    cores per jax task, or MPI ranks per node for multinest
-#                     (for smc it is the node's total cores, split by JAX_MPI_RANKS)
+#   ranks-per-node    cores per node for a jax sampler, split over JAX_MPI_RANKS
+#                     ranks, or MPI ranks per node for multinest
 #   resolution-k      cross-section resolution in k: 1, 15, 50, 100
 #   branch            jax (taurex4, .venv_jax, default) | original (taurex3, .venv)
 #   solver            multinest [default] | laplace | nuts | smc
 #
 # laplace|nuts|smc select the differentiability plugin's optimizer: it fits the
-# mode and draws with that sampler (smc also returns log Z). The JAX samplers
-# run one task per node and use all of that node's cores through XLA. With more
-# than one node the tasks are MPI ranks: smc shards the particle axis, nuts
-# shards the chains (num_chains must be at least the node count), and laplace
-# fits on rank 0 and broadcasts. multinest runs taurex3 under mpirun.
+# mode and draws with that sampler (smc also returns log Z). Nuts and smc shard
+# over MPI ranks, JAX_MPI_RANKS per node: smc splits the particle axis and nuts
+# splits the chains (num_chains must be a multiple of the total rank count).
+# laplace only fits on rank 0 and broadcasts. multinest runs taurex3 under
+# mpirun.
 #
 # A sharded jax sampler (nuts, smc) is raised to JAX_MIN_NODES (default 2)
 # when fewer nodes are requested. laplace does not shard, so it keeps the nodes
@@ -25,25 +25,28 @@
 # The hyperparameters below are set for one final posterior on the 11-parameter
 # WFC3 fit. The measured bottleneck of the first smc/nuts runs was that a single
 # JAX process uses only about 15-20 of a node's 128 cores (mean load1 ~19), so
-# the node sat idle. smc therefore runs several MPI ranks per node, each with a
-# slice of the particle axis and of the cores; the batch is kept small because
+# the node sat idle. Both samplers therefore run several MPI ranks per node, each
+# with a slice of the work and of the cores; the smc batch is kept small because
 # one particle needs roughly 2 GB while it is being evaluated.
 #
 # Environment overrides:
 #   JAX_MIN_NODES=2         minimum nodes for a jax sampler
-#   JAX_NUM_SAMPLES=800     nuts draws
-#   JAX_NUM_CHAINS=16       nuts chains; must be at least the MPI node count
-#   JAX_NUM_WARMUP=100      nuts warm-up steps, per chain (the Laplace
-#                           whitening already sets the geometry, so a short one
-#                           is enough)
+#   JAX_NUM_SAMPLES=3000    nuts draws in total, num_samples/num_chains per
+#                           chain; 800 gave 50 per chain, too few to reach the
+#                           ESS 400 the convergence report needs
+#   JAX_NUM_CHAINS=16       nuts chains; must be a multiple of the total ranks
+#   JAX_NUM_WARMUP=300      nuts warm-up steps per chain; all chains on a rank
+#                           are adapted together (the Laplace whitening already
+#                           sets the geometry, so 300 is enough to refine it)
 #   JAX_MAX_NUM_DOUBLINGS=6 nuts trajectory cap, at most 2**6 leapfrogs
 #   JAX_DENSE_MASS=0        nuts: adapt a dense mass matrix (redundant after the
 #                           Laplace whitening and slow to adapt)
 #   JAX_SMC_FIT=lbfgs       smc mode search: lbfgs or adam
-#   JAX_SMC_FIT_ITERATIONS=80  smc mode-search steps; the mode only seeds the
-#                           proposal, so a loose fit is enough
-#   JAX_MPI_RANKS=4         smc: MPI ranks per node, splitting the node's cores;
-#                           1 keeps the one-task-per-node layout
+#   JAX_SMC_FIT_ITERATIONS=200  smc mode-search steps; the mode seeds the
+#                           proposal, and 80 steps left it at the gradient
+#                           clip with an unusable proposal
+#   JAX_MPI_RANKS=4         nuts and smc: MPI ranks per node, splitting the
+#                           node's cores; 1 keeps a one-task-per-node layout
 #   JAX_NUM_PARTICLES=1024  smc particles; also its posterior resolution
 #   JAX_SMC_HMC_STEPS=4     smc leapfrogs per particle per stage
 #   JAX_SMC_MAX_STEPS=20    smc stage cap; a ladder that hits it is reported
@@ -102,9 +105,9 @@ if [ "$SOLVER" = jax ] && [ "$BRANCH" != jax ]; then
     exit 2
 fi
 
-# One task per node is what lets each node's XLA use all of its cores, and a
-# second node halves an smc ladder or a nuts run. Both take two nodes unless the
-# caller insists on one (JAX_MIN_NODES=1).
+# A second node halves an smc ladder or a nuts run because both shard over the
+# MPI ranks; both take two nodes unless the caller insists on one
+# (JAX_MIN_NODES=1).
 if [ "$SOLVER" = jax ] && [ "$JAX_SAMPLER" != laplace ]; then
     JAX_MIN_NODES=${JAX_MIN_NODES:-2}
     if [ "$NODES" -lt "$JAX_MIN_NODES" ]; then
@@ -115,13 +118,13 @@ if [ "$SOLVER" = jax ] && [ "$JAX_SAMPLER" != laplace ]; then
 fi
 
 # ---------------- sampler budget ----------------
-JAX_NUM_SAMPLES=${JAX_NUM_SAMPLES:-800}
+JAX_NUM_SAMPLES=${JAX_NUM_SAMPLES:-3000}
 JAX_NUM_CHAINS=${JAX_NUM_CHAINS:-16}
-JAX_NUM_WARMUP=${JAX_NUM_WARMUP:-100}
+JAX_NUM_WARMUP=${JAX_NUM_WARMUP:-300}
 JAX_MAX_NUM_DOUBLINGS=${JAX_MAX_NUM_DOUBLINGS:-6}
 JAX_DENSE_MASS=${JAX_DENSE_MASS:-0}
 JAX_SMC_FIT=${JAX_SMC_FIT:-lbfgs}
-JAX_SMC_FIT_ITERATIONS=${JAX_SMC_FIT_ITERATIONS:-80}
+JAX_SMC_FIT_ITERATIONS=${JAX_SMC_FIT_ITERATIONS:-200}
 JAX_NUM_PARTICLES=${JAX_NUM_PARTICLES:-1024}
 JAX_SMC_HMC_STEPS=${JAX_SMC_HMC_STEPS:-4}
 JAX_SMC_MAX_STEPS=${JAX_SMC_MAX_STEPS:-20}
@@ -135,31 +138,37 @@ JAX_PILOT_BLEND=${JAX_PILOT_BLEND:-0.5}
 JAX_PRIOR_DOMINATED_SIGMA=${JAX_PRIOR_DOMINATED_SIGMA:-3}
 JAX_MPI_RANKS=${JAX_MPI_RANKS:-4}
 
-# SMC shards its particles over MPI ranks. The node logs show a single JAX
-# process uses only about 15-20 of 128 cores, so several ranks per node are what
-# turns an idle node into a busy one. NUTS keeps one task per node: its warm-up
-# is a single sequential chain, so extra ranks would only repeat it.
-SMC_MULTI_RANK=0
-if [ "$SOLVER" = jax ] && [ "$JAX_SAMPLER" = smc ] && [ "$JAX_MPI_RANKS" -gt 1 ]; then
+# nuts and smc shard over MPI ranks. The node logs show a single JAX process
+# uses only about 15-20 of 128 cores: one spectrum is too small to feed the
+# node, and 128 threads on it mainly contend. Several ranks per node, each with
+# a slice of the work and a slice of the cores, is what fills the node. NUTS
+# shards its chains and SMC its particles; laplace stays on rank 0.
+MULTI_RANK=0
+if [ "$SOLVER" = jax ] && [ "$JAX_SAMPLER" != laplace ] \
+    && [ "$JAX_MPI_RANKS" -gt 1 ]; then
     if [ "$JAX_MPI_RANKS" -gt "$RANKS_PER_NODE" ] \
         || [ $((RANKS_PER_NODE % JAX_MPI_RANKS)) -ne 0 ]; then
         echo "JAX_MPI_RANKS must divide <ranks-per-node> (${RANKS_PER_NODE})" >&2
         exit 2
     fi
-    SMC_MULTI_RANK=1
+    MULTI_RANK=1
 fi
 
 # One particle needs about 2 GB while it is evaluated, so the batch is the
 # memory knob. Sharding a node over several ranks keeps each rank's batch small
 # and the node's total in check; a single task can afford a larger batch.
 if [ -z "$JAX_SMC_BATCH_SIZE" ]; then
-    [ "$SMC_MULTI_RANK" = 1 ] && JAX_SMC_BATCH_SIZE=8 || JAX_SMC_BATCH_SIZE=32
+    [ "$MULTI_RANK" = 1 ] && JAX_SMC_BATCH_SIZE=8 || JAX_SMC_BATCH_SIZE=32
 fi
 
+# Every rank samples chains_here = num_chains/total_ranks, so the chains must
+# divide over all ranks: a remainder would give some ranks an empty (or larger)
+# shard, and the pooled diagnostics assume every chain was drawn.
+JAX_TOTAL_RANKS=$((NODES * JAX_MPI_RANKS))
 if [ "$SOLVER" = jax ] && [ "$JAX_SAMPLER" = nuts ] \
-    && [ "$JAX_NUM_CHAINS" -lt "$NODES" ]; then
-    echo "nuts over ${NODES} nodes needs num_chains >= ${NODES}, not" \
-        "${JAX_NUM_CHAINS}; raise JAX_NUM_CHAINS" >&2
+    && [ $((JAX_NUM_CHAINS % JAX_TOTAL_RANKS)) -ne 0 ]; then
+    echo "nuts needs num_chains (${JAX_NUM_CHAINS}) to be a multiple of" \
+        "${JAX_TOTAL_RANKS} rank(s) (NODES x JAX_MPI_RANKS)" >&2
     exit 2
 fi
 
@@ -231,19 +240,31 @@ if [ "$SOLVER" = jax ]; then
     else
         MODS="$MODS blackjax"
     fi
-    if [ "$NODES" -gt 1 ] || [ "$SMC_MULTI_RANK" = 1 ]; then
+    if [ "$NODES" -gt 1 ] || [ "$MULTI_RANK" = 1 ]; then
         MODS="$MODS mpi4py"
     fi
     for m in $MODS; do
         "$VENV/bin/python" -c "import $m" >/dev/null \
             || { echo "$VENV cannot import $m: install the jax deps" >&2; exit 2; }
     done
+    # numpyro is optional: `auto` falls back to blackjax without it. Say which
+    # sampler this job will actually run, so a slower-than-expected nuts run is
+    # not a mystery.
+    if [ "$JAX_SAMPLER" = nuts ]; then
+        if "$VENV/bin/python" -c "import numpyro" >/dev/null 2>&1; then
+            echo "nuts     : numpyro $( "$VENV/bin/python" -c \
+                'import numpyro; print(numpyro.__version__)' )"
+        else
+            echo "nuts     : numpyro is not installed, so this run uses blackjax" \
+                "(pip install numpyro to use the maintained sampler)"
+        fi
+    fi
 fi
 
 # ---------------- launch layout ----------------
-# A jax sampler is one task per node, with <ranks-per-node> read as the cores
-# of each task: XLA spreads every compiled program over those cores. With more
-# than one node the tasks are MPI ranks and the sampler shards over them.
+# nuts and smc run one MPI rank per core slice, and laplace one task per node
+# with <ranks-per-node> read as the cores of that task: XLA spreads every
+# compiled program over those cores.
 NTASKS_PER_NODE=128
 TIME=${TIME:-04:00:00}
 [ "$RANKS_PER_NODE" -le "$NTASKS_PER_NODE" ] || {
@@ -265,11 +286,11 @@ mkdir -p "$SCRIPT_DIR"
 LIGHT_FLAG=
 [ "$LIGHT" = 1 ] && LIGHT_FLAG=--light
 
-if [ "$SMC_MULTI_RANK" = 1 ]; then
-    # Several MPI ranks per node, each with a slice of the cores. SMC shards the
-    # particle axis over them, so the node's cores are used by independent JAX
-    # processes rather than one process whose single-model parallelism saturates
-    # after a few threads.
+if [ "$MULTI_RANK" = 1 ]; then
+    # Several MPI ranks per node, each with a slice of the cores. NUTS shards the
+    # chain axis and SMC the particle axis, so the node's cores are used by
+    # independent JAX processes rather than one process whose single-model
+    # parallelism saturates after a few threads.
     RANKS_TOTAL=$((NODES * JAX_MPI_RANKS))
     CORES=$((RANKS_PER_NODE / JAX_MPI_RANKS))
     LAYOUT_TAG="${NODES}n${JAX_MPI_RANKS}r${CORES}c"
@@ -283,8 +304,8 @@ if [ "$SMC_MULTI_RANK" = 1 ]; then
 #SBATCH --mem=0
 #SBATCH --exclusive"
 elif [ "$SOLVER" = jax ]; then
-    # One task per node, all of the node's cores in that task. NUTS shards its
-    # chains over the nodes; laplace only fits and broadcasts.
+    # One task per node, all of the node's cores in that task; laplace only fits
+    # on rank 0 and broadcasts.
     CORES=$RANKS_PER_NODE
     LAYOUT_TAG="${NODES}n${CORES}c"
     LAYOUT_DESC="${NODES} node(s), 1 task/node, ${CORES} cores/task"
@@ -314,7 +335,7 @@ MULTI="multi_${TAG}"
 LABEL="mem_${TAG}"
 JOB_NAME="taurex-${RES_K}k-${LAYOUT_TAG}-${SOLVER_TAG}"
 
-if [ "$SMC_MULTI_RANK" = 1 ]; then
+if [ "$MULTI_RANK" = 1 ]; then
     # srun gives each rank its own cpuset, the slice XLA sizes its pool from.
     LAUNCH="    srun --exclusive -N ${NODES} -n ${RANKS_TOTAL} --cpus-per-task=${CORES} --cpu-bind=cores \\
         taurex -i ${PARFILE} --retrieval -o ${OUTPUT} ${LIGHT_FLAG}"

@@ -18,8 +18,8 @@ the HDF5 layout are untouched.
 `src/taurex/differentiability/` holds `physics.py` (profile, path matrix, opacity
 interpolation, smoothing), `model.py` (`Atmosphere`), `optimizer.py`
 (`LaplaceOptimizer`) and `__init__.py`. `pyproject.toml` gains the
-`differentiable` extra (`jax`, `optax`, `blackjax`) and the entry point that
-resolves `optimizer = laplace`.
+`differentiable` extra (`jax`, `optax`, `blackjax`, `numpyro`) and the entry point
+that resolves `optimizer = laplace`.
 
 ```console
 $ pip install -e . --no-deps
@@ -43,8 +43,12 @@ picks what happens next, all of it off that one fit:
   (the Gershgorin bound) would add the off-diagonal row to every diagonal entry
   and shrink every error bar by an order of magnitude; that is what an earlier
   revision did, and it is why its Laplace posteriors looked too narrow.
-- `nuts`: blackjax NUTS from the mode, whitened by the Laplace covariance. Exact,
-  equally weighted draws, one trajectory of gradients each. Its cost is
+- `nuts`: NUTS from the mode, whitened by the Laplace covariance. Exact,
+  equally weighted draws, one trajectory of gradients each. The backend is
+  NumPyro's maintained `numpyro.infer.NUTS` by default (`nuts_backend = auto`
+  selects it when importable) and falls back to the in-tree blackjax
+  implementation otherwise; both run in the same whitened coordinates and
+  return the same diagnostics. Its cost is
   `num_samples * leapfrogs_per_draw` gradients, so the Laplace covariance is what
   keeps the trajectories short. The run logs the leapfrogs per draw: tens is a
   healthy whitening, and a value near the `max_num_doublings` ceiling means the
@@ -95,17 +99,21 @@ different things look like that, and they need different treatment.
   competitive. The answer is not to follow the gradient across the flat region
   but to start at the mode and propose from the covariance; `smc_start =
   laplace` and `smc_fit = lbfgs` do that.
-- *Inside the posterior*, some coordinates carry no data curvature at all. Their
-  posterior is the prior, but the clipped Laplace covariance can still be far
-  narrower than the prior there, which stretches the whitened target and turns
-  a flat direction into trajectories of thousands of leapfrogs, or an SMC
-  proposal whose weights collapse to one particle. The optimiser therefore
-  computes the data curvature as the Hessian of the negative log posterior
-  minus its prior-and-Jacobian part, and for a coordinate whose data error bar
-  exceeds `prior_dominated_sigma` (default 3) prior standard deviations it uses
-  the prior's own variance in `u` (the logistic `pi^2/3`) for the whitening and
-  the SMC proposal. The target is unchanged, the effective dimension is logged,
-  and `prior_dominated_sigma = None` turns the test off.
+- *Inside the posterior*, some directions carry no data curvature at all.
+  Their posterior is the prior, but the clipped Laplace covariance can still be
+  far narrower than the prior there, which stretches the whitened target and
+  turns a flat direction into trajectories of thousands of leapfrogs, or an SMC
+  proposal whose weights collapse to one particle. The flatness is a
+  degeneracy, a *combination* of parameters the data leave free, so testing one
+  coordinate at a time misses it (each coordinate of the combination looks
+  constrained) and can flag a coordinate the data does constrain. The optimiser
+  therefore diagonalises the data curvature, the Hessian of the negative log
+  posterior minus its prior-and-Jacobian part, and any direction whose data
+  error bar exceeds `prior_dominated_sigma` (default 3) prior standard
+  deviations is given the prior's own variance in `u` (the logistic `pi^2/3`)
+  for the whitening and the SMC proposal. The target is unchanged, the number
+  of flat directions and the effective dimension are logged, and
+  `prior_dominated_sigma = None` turns the test off.
 
 The proposal also has to survive a posterior that bends away from the local
 Hessian or is multimodal. Before committing to a tempering ladder, SMC tries the
@@ -145,6 +153,17 @@ a handful of particles. With the correct convention the ESS target is met and
 the ladder either reaches ``beta = 1`` with a healthy population or stops at
 ``smc_max_steps`` and says so.
 
+The sharded ladder computes its increment in numpy rather than through
+blackjax, because the particles are distributed over MPI ranks. That solver
+compares the log ESS with ``log(target * N)``, so its target is the *fraction*
+``smc_target_ess`` of the particles, not a count. A regression there compared
+the ESS itself (a count) with ``log(target * N)`` and therefore tuned every
+stage to about ``log(N) ~ 5`` particles: the stage collapsed, resampling cloned
+those five points, the HMC could no longer spread them (acceptance printed
+``0.00``), and the final ``ESS`` of 1024 was 1024 identical copies. The solver
+is now ``_tempering_increment``, is unit-tested against a wide log likelihood,
+and warns once if a stage moves almost none of its particles.
+
 The run logs the revision marker and the file the optimiser was imported from,
 the covariance spectrum, the NUTS leapfrogs per draw and the SMC stages, so a
 cluster run can be checked without guessing which build is installed.
@@ -179,16 +198,17 @@ quasi-Newton chain is sequential. The cluster runs that motivated this measured
 where the time actually goes: on a run whose node averaged `load1` of 10-19, a
 single JAX process used less than a sixth of the 128 cores, and the node sat
 idle. A single process does not parallelise a single model past a few threads,
-so the sampler is now laid out as several MPI ranks per node: SMC splits the
-particle axis, NUTS splits the chains (``num_chains`` must be at least the rank
-count) and laplace only fits and broadcasts. SMC therefore runs several MPI
-ranks per node (`JAX_MPI_RANKS`, default 4, each with a slice of the node's cores
-and a shard of the particles); the particle batch is kept small (`smc_batch_size`
-default 8) because one particle needs roughly 2 GB while it is evaluated, and the
-node has to fit every rank's batch. Two nodes halve an SMC ladder or a NUTS run;
+and 128 threads on one spectrum mostly contend, so the samplers are laid out as
+several MPI ranks per node (`JAX_MPI_RANKS`, default 4, each with a slice of the
+node's cores): SMC splits the particle axis and NUTS splits the chains
+(`num_chains` must be a multiple of `nodes * JAX_MPI_RANKS`, so every rank draws
+the same number of chains), while laplace only fits and broadcasts. The SMC
+particle batch is kept small (`smc_batch_size` default 8) because one particle
+needs roughly 2 GB while it is evaluated, and the node has to fit every rank's
+batch. Two nodes halve an SMC ladder or a NUTS run;
 ``submit.sh`` raises ``smc`` and ``nuts`` to two nodes unless `JAX_MIN_NODES=1` is
 exported, while ``laplace`` keeps the nodes it is given. ``poetry.lock`` has no
-`jax`, `optax` or `blackjax`: run `poetry lock` first.
+`jax`, `optax`, `blackjax` or `numpyro`: run `poetry lock` first.
 
 The compiled programs are shared through `JAX_COMPILATION_CACHE_DIR`, but a CPU
 executable does not always serialise, and then a rank-0 warm-up followed by a
@@ -206,13 +226,36 @@ inverse Hessian their width is right for a correlated, well conditioned fit.
 and with the Laplace whitening it costs tens of gradients per draw. A chain that
 starts at one mode cannot cross to another one, so it is the wrong tool when the
 posterior is split between a cloudy and a clear solution: it will report one
-branch as if it were the whole posterior. Its warm-up is a single sequential
-chain and is what dominates its wall clock, so it is kept short (100 steps) and
-without the pilot or a dense mass matrix: the Laplace whitening already sets the
-geometry, and the pilot doubled the sequential NUTS work before the real warm-up
-started. The knobs that matter are `num_warmup`, `num_samples` and
-`max_num_doublings` (6; if the logged leapfrogs sit at the `2**doublings`
-ceiling the metric is still wrong and the draws are truncated).
+branch as if it were the whole posterior. Its warm-up now adapts **every chain at
+once under `jax.vmap`**, as NumPyro (and therefore exojax) does, instead of
+adapting one chain and copying it; each chain also starts from its own jittered
+point in the whitened space, with one chain kept at the mode as a safe reference.
+The pooled step size and metric are used for the sampling phase, so the chains
+share one target but not one adaptation. This is what makes the split-chain
+diagnostics meaningful: before, every chain was an identical copy at draw zero.
+
+The run reports the convergence diagnostics exojax's NUTS benchmark uses, computed
+in numpy so neither ArviZ nor NumPyro is required to *read* them: rank-normalised
+split R-hat (worst of the positive and folded values), rank-normalised bulk ESS,
+tail ESS at the 5%/95% indicators, and the number of divergent transitions. The
+quality rules are `R-hat < 1.01`, bulk ESS at least 400, at least four chains and
+zero divergences; a run that misses them logs `NUTS: convergence not established`
+and names the failing parameters, and `optimizer.nuts_parameters["diagnostics"]`
+carries the full per-parameter report. `num_warmup` and `num_samples` are the
+knobs that matter; if the logged leapfrogs sit at the `2^max_num_doublings`
+ceiling, the metric is still wrong and the draws are truncated.
+
+`nuts_backend` chooses the implementation: `auto` (default) uses NumPyro's
+`MCMC(NUTS(chain_method="vectorized"))` when `numpyro` imports and falls back to
+blackjax otherwise; `numpyro` and `blackjax` force one. Both backends sample the
+same target — an improper uniform in the whitened `v` plus the existing log
+density through `u = u_map + L v` — so no prior is applied twice and the draws
+are comparable. NumPyro is an optional dependency (`pip install numpyro`, or
+`pip install .[differentiable]`); the diagnostics above stay in numpy so a
+NumPyro-less install still reports them. The pilot stays
+off (it doubled the sequential NUTS work before the real warm-up), and the dense
+mass matrix stays off because the Laplace whitening already removes the
+correlations.
 
 `smc` is the reference posterior when it is not a Gaussian, and the only
 sampler that returns `log Z`. A stage costs
@@ -226,12 +269,14 @@ ladder entirely, while a prior ladder pays many more stages for the same
 posterior. The mixture weights are the posterior heights, floored at a fraction
 of an equal share, so a basin the fit did not fully converge on still receives
 particles; the floor changes only the proposal and SMC reweights against the
-true target. The mode search now stops at 80 steps and 4 starts: the mode only
-seeds the proposal, and 8 starts x 200 steps was 35 minutes of the last run for
-a proposal that was still rejected. On a prior start the HMC metric is the
-spread of the prior draws rather than the Laplace at the mode, and every stage
-updates it from the moved particles, blended with the uniform weights so a
-collapsed stage cannot freeze it to a point.
+true target. The mode search runs 4 starts for 200 steps: cutting it to 80
+left the mode at the gradient clip with a proposal the importance weights
+rejected (ESS 1/1024), and the first 80 steps are the cheap ones. A start whose
+gradient is still at the clip is a kink, not a mode, and is no longer allowed to
+win the best-start selection over a converged one. On a prior start the HMC
+metric is the spread of the prior draws rather than the Laplace at the mode, and
+every stage updates it from the moved particles, blended with the uniform
+weights so a collapsed stage cannot freeze it to a point.
 
 These three are the whole set: `laplace`, `nuts` and `smc`. The `importance`
 sampler that earlier revisions exposed is the zero-gradient branch of `smc`
@@ -241,8 +286,12 @@ left as weaker duplicates.
 
 `submit.sh` encodes that: `./submit.sh 2 128 50 jax smc` runs 1024 particles
 from a 4-start mixture of up to 4 modes with a 4-leapfrog HMC kernel over 4
-ranks per node, and `... jax nuts` runs 800 draws over 16 chains with a 100-step
-warm-up without a dense mass matrix or a pilot, on one task per node.
+ranks per node, and `... jax nuts` runs 3000 draws over 16 chains (two per rank
+on eight ranks) with a 300-step warm-up without a dense mass matrix or a pilot.
+The 800-draw default of earlier revisions gave 50 draws per chain, which cannot
+reach the bulk ESS of 400 the convergence report requires; the extra draws cost
+far less than the unconverged run they replace, because a usable metric keeps
+the trajectories to a few leapfrogs.
 
 Two parameterisation aids sit under the samplers. `mode = auto` picks a log
 prior when a parameter's bounds are both positive and span more than two
@@ -257,4 +306,27 @@ off by default (`pilot_samples = 0`): on the cluster it ran 100 warm-up steps
 plus 200 draws before the real NUTS warm-up, doubling the sequential work that
 had already stopped the run from finishing, and the warm-up adapts the same
 geometry anyway.
+
+## What was taken from exojax
+
+[exojax](https://github.com/HajimeKawahara/exojax) no longer ships its own
+sampler; its HMC-NUTS is NumPyro's NUTS (vectorised chains) with a strict
+diagnostic report. The parts worth adopting were the ones that make a NUTS run
+*checkable* and its chains independent:
+
+- every chain is warmed up in parallel under `jax.vmap` (`numpyro.infer.MCMC`
+  does the same), instead of adapting one chain and copying it;
+- each chain starts from its own point, so split-chain R-hat is meaningful;
+- rank-normalised split R-hat, bulk and tail ESS, and divergences are reported
+  against the thresholds `R-hat < 1.01`, `ESS >= 400`, `>= 4` chains and zero
+divergences, and a failing run says so;
+- the `num_steps`/`accept_prob`-style diagnostics are logged rather than left to
+  the user to infer from a corner plot.
+
+The diagnostics are implemented in numpy (`_nuts_diagnostics` and helpers), so
+neither ArviZ nor NumPyro is a dependency; the sampler is NumPyro's when
+installed and blackjax otherwise (`nuts_backend`). The
+hand-specified inverse mass matrix from exojax's older scripts is not needed
+because the Laplace whitening derives it. Their nested-sampling alternative
+(JAXNS) is not adopted: nested sampling was ruled out for this work.
 The pilot is a warm-cache or quality choice: it adds a NUTS compile.
