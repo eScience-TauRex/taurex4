@@ -441,6 +441,29 @@ the other half. This changes only the proposal, so the importance estimate
 stays exact; it either raises the ESS enough to skip the ladder or leaves the
 run on the prior path it already had.
 
+The next SMC run made the time target but lost the posterior, and the reason
+is a property of the model, not of the sampler. With 1024 scout draws the best
+score was **+166** instead of the previous -436, but **0 of the 32 screened
+candidates had a smooth gradient**: the top of the likelihood is a cloud-deck
+kink, not a mode. The fit stalled at gradient `1e4`, Adam improved none of the
+stalled starts, and the Hessian built from that point poisoned the annealed
+metric: the ladder still ran (final ESS 850/1024, 83%) but the posterior
+collapsed to a narrow solution and the evidence moved from ~221 to 224.4 in
+spite of a quoted error of 0.15, i.e. the run-to-run spread of a prior ladder
+is several nats, not 0.15.
+
+That is a discontinuous-likelihood hazard: a measure-zero kink can carry an
+enormous likelihood, a gradient method will sit exactly on it, and the
+posterior it implies is not the one a prior sampler sees. The scout now screens
+up to `max(8 * n_starts, 128)` candidates (not 32), and if there is at least one
+smooth candidate it **uses only smooth ones**: the remaining starts are jittered
+copies of the smooth points, never promoted kinks. The smooth scout draws are
+also the ones kept for the proposal components, and the mode summary now prints
+the gradient it ended on (`gradient 1.2e-02 (stopped on a plateau)`). If even 128
+candidates are all kinks, the run says so; in that case the locally smooth part
+of the posterior is not where the likelihood is highest, and a gradient sampler
+cannot be trusted to build its metric there.
+
 The step size of that kernel is adapted multiplicatively, with a bounded gain,
 not with Stan's dual averaging. Dual averaging is designed for hundreds of
 iterations on one fixed target; a tempering ladder has a handful of stages and
@@ -462,8 +485,9 @@ gradient was much cheaper than a NUTS trajectory; both are gone rather than
 left as weaker duplicates.
 
 `submit.sh` encodes that: `./submit.sh 2 128 50 jax smc` runs 1024 particles
-from a mixture of up to 8 of the 16 scout-seeded starts with a 6-leapfrog HMC
-kernel over 8 ranks per node (16 ranks, all 128 cores of a node), and
+from a mixture of up to 8 fitted modes and 12 scout-seeded components with a
+6-leapfrog HMC kernel over 8 ranks per node (16 ranks, all 128 cores of a
+node), and
 `... jax nuts` runs 2000 draws over one chain per rank (16 chains on sixteen
 ranks), a 250-step warm-up, a dense mass matrix, 32-draw chunks, target
 acceptance 0.7 and the early stop on. Eight ranks per node rather than four is

@@ -59,7 +59,7 @@ from .model import Atmosphere
 
 Array = jax.Array
 
-_OPTIMIZER_REVISION = "2026-12 sharded scout + proposal"
+_OPTIMIZER_REVISION = "2026-12 kink-safe scout + sharded proposal"
 """Marker printed at the start of a fit, so a stale cluster install is visible."""
 
 _NON_FINITE_OBJECTIVE = 1e10
@@ -2678,11 +2678,12 @@ class LaplaceOptimizer(Optimizer):
             # "slow model" and shows whether more than one rank is fitting.
             self.info(
                 "Mode fit on rank %d: %d steps in %.0f s after %.0f s of "
-                "compilation (%s)",
+                "compilation, gradient %.2e (%s)",
                 rank,
                 self.iterations,
                 self.fit_time,
                 self.compile_time,
+                fit_gradient_norm,
                 "converged"
                 if fit_gradient_norm <= fit_tolerance
                 else (
@@ -6104,7 +6105,10 @@ class LaplaceOptimizer(Optimizer):
         # Screen the candidates by gradient before spending a rank on them: a
         # good score at a kink is a bad starting point, and one bad start holds
         # up the whole distributed fit because every rank waits at the gather.
-        candidate_count = min(int(order.size), max(2 * self.n_starts, 24))
+        # The screen is wider than the start count because on the 50k fit the
+        # entire top of the likelihood was a cloud-deck kink (0 of 32 smooth) and
+        # the smooth basins only appeared further down the score order.
+        candidate_count = min(int(order.size), max(8 * self.n_starts, 128))
         candidates = order[:candidate_count]
 
         def gradient_norm(point: Array) -> Array:
@@ -6154,33 +6158,42 @@ class LaplaceOptimizer(Optimizer):
             for candidate, norm in zip(candidates, candidate_gradients)
             if np.isfinite(norm) and norm <= _SCOUT_GRADIENT_CAP
         ]
-        if len(smooth) >= slots:
+        finite_gradients = candidate_gradients[np.isfinite(candidate_gradients)]
+        median_gradient = (
+            float(np.median(finite_gradients))
+            if finite_gradients.size
+            else float("nan")
+        )
+        # Ranked starts must have a slope, not a kink. If the smooth candidates
+        # are fewer than the ranks, the remaining starts are jittered copies of
+        # the smooth ones rather than the high-scoring kinks: a kink has no
+        # usable Hessian, and on the 4 Dec run letting one win produced a
+        # Laplace metric that collapsed the SMC posterior to a spike.
+        pad_smooth = False
+        if len(smooth) >= 1:
             order = np.asarray(smooth, dtype=np.int64)
-            finite_gradients = candidate_gradients[
-                np.isfinite(candidate_gradients)
-            ]
-            median_gradient = (
-                float(np.median(finite_gradients))
-                if finite_gradients.size
-                else float("nan")
-            )
+            pad_smooth = len(smooth) < slots
+            self._scout_points = points_np[order].copy()
+            self._scout_scores = scores[order].copy()
             self.info(
                 "Mode fit: %d of %d scout candidates have a gradient below "
-                "%.0f (median %.2g); the rest are kinks or prior bounds",
+                "%.0f (median %.2g); keeping only the smooth ones",
                 len(smooth),
                 int(candidates.size),
                 _SCOUT_GRADIENT_CAP,
                 median_gradient,
             )
         else:
-            # Too few smooth points to seed every rank: keep the score order
-            # and let the bounded line search handle the rest.
+            # No smooth point in the screened window. Keep the score order but
+            # say so: every start is a kink and the Hessian the sampler builds
+            # from one is not a posterior covariance.
             self.warning(
-                "Mode fit: only %d of %d scout candidates have a gradient "
-                "below %.0f; keeping the best-score starts",
-                len(smooth),
+                "Mode fit: none of the %d scout candidates has a gradient "
+                "below %.0f (median %.2g); the high-likelihood region is "
+                "kink-dominated and the starts are not modes",
                 int(candidates.size),
                 _SCOUT_GRADIENT_CAP,
+                median_gradient,
             )
         spacing = 0.5 * max(self.start_scale, 0.1)
         chosen: t.List[npt.NDArray[np.float64]] = []
@@ -6195,15 +6208,30 @@ class LaplaceOptimizer(Optimizer):
             if len(chosen) >= slots:
                 break
         if len(chosen) < slots:
-            # The prior draw was too clustered for the spacing; fill the
-            # remaining ranks with the next best distinct points.
-            for index in order:
-                if len(chosen) >= slots:
-                    break
-                candidate = points_np[index]
-                if any(np.allclose(candidate, kept) for kept in chosen):
-                    continue
-                chosen.append(candidate)
+            if pad_smooth and chosen:
+                # Jitter the smooth points instead of promoting a kink. The
+                # jitter is a quarter of the start scale, small enough to stay
+                # on the same side of a layer boundary.
+                fill = slots - len(chosen)
+                base = np.asarray(chosen, dtype=float)
+                key, jitter_key = jax.random.split(key)
+                noise = np.asarray(
+                    jax.random.normal(
+                        jitter_key, (fill, dimension), dtype=dtype
+                    )
+                ) * (0.25 * max(self.start_scale, 0.1))
+                extra = base[np.arange(fill) % base.shape[0]] + noise
+                chosen.extend(list(extra))
+            else:
+                # The prior draw was too clustered for the spacing; fill the
+                # remaining ranks with the next best distinct points.
+                for index in order:
+                    if len(chosen) >= slots:
+                        break
+                    candidate = points_np[index]
+                    if any(np.allclose(candidate, kept) for kept in chosen):
+                        continue
+                    chosen.append(candidate)
         if not chosen:
             chosen = [np.asarray(u0, dtype=float)]
         starts = np.vstack(
