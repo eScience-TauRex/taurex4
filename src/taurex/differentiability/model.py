@@ -13,13 +13,11 @@ arithmetic is re-expressed in JAX.
 
 Two choices matter for a compiled forward pass, and both are deliberate:
 
-* the flat cloud deck computes a sigmoid edge at each fitted boundary, just
-  as the Lee-Mie deck does, instead of selecting a python slice or a discrete
-  layer mask: a slice needs concrete integers and would force a re-trace
-  whenever the cloud top moves, and a hard mask would make the spectrum jump
-  as the boundary crosses a layer. A piecewise-linear overlap removes the jump
-  but leaves a slope discontinuity at every boundary, which stalls a gradient
-  sampler, so the edge is smoothed over a fraction of a layer;
+* the flat cloud deck computes each layer's overlap with the traced
+  ``[top, bottom]`` interval and clips it at zero, instead of selecting a
+  python slice: a slice needs concrete integers and would force a re-trace
+  whenever the cloud top moves, and a discrete layer mask would make the
+  spectrum jump as the boundary crosses a layer;
 * the layer state is threaded through with :func:`jax.lax.scan` in
   :mod:`taurex.differentiability.physics` rather than a python loop.
 
@@ -677,15 +675,12 @@ def _log_boundary(
 class FlatMiePlan(ContributionPlan):
     """Flat, grey absorption between two pressures.
 
-    The numpy plan weights each layer by its overlap with the deck, selected by a
-    hard layer mask. The overlap alone is continuous but piecewise linear in the
-    deck top, and its slope jumps at every layer boundary; combined with the mask
-    that made the spectrum piecewise linear in ``flat_topP`` and stalled the
-    gradient samplers. This plan replaces both with a sigmoid edge at each
-    boundary, exactly as :class:`LeeMiePlan` does, so the fitted top has a
-    continuous derivative while the layer fraction is preserved. The sigmoid
-    width is :attr:`smooth_width_in_layers`, and the forward value matches the
-    numpy overlap to better than a thousandth.
+    The sigma of each layer is the fraction of that layer inside the deck, the
+    same overlap :meth:`taurex.contributions.flatmie.FlatMieContribution`
+    computes. The overlap is kept traced and clipped at zero rather than
+    selected with a discrete layer mask, so a fitted cloud top has a continuous
+    (piecewise-linear) gradient and a mode search is not stopped by jumps at the
+    layer boundaries.
 
     Parameters
     ----------
@@ -698,18 +693,6 @@ class FlatMiePlan(ContributionPlan):
     """
 
     name = "FlatMie"
-
-    #: Width of the smoothed cloud-deck edge, in units of one layer of the
-    #: log10 pressure grid. The numpy plan multiplies each layer's overlap with
-    #: the deck by a hard layer mask, and the overlap itself is piecewise linear
-    #: in the deck top: together they make the spectrum piecewise linear in
-    #: ``flat_topP``, with a slope jump at every layer boundary. The 4 Dec run
-    #: found a smooth gradient at only 4 of 1011 prior draws for that reason.
-    #: Each edge is a sigmoid of this width instead, as in
-    #: :class:`LeeMiePlan`; at ``0.125`` layers the layer outside the deck gets
-    #: ``sigmoid(-8) = 3e-4`` of the cross-section, so the forward value stays
-    #: within a thousandth of the numpy overlap while the boundary is smooth.
-    smooth_width_in_layers = 0.125
 
     def __init__(self, atmosphere: "Atmosphere", pressure_levels: np.ndarray) -> None:
         """Initialise the plan.
@@ -726,17 +709,10 @@ class FlatMiePlan(ContributionPlan):
         self._atmosphere = atmosphere
         # Built once here: the numpy code flips this grid inside the forward
         # pass, which a traced function cannot do to a closed over array.
-        levels = np.log10(
-            np.asarray(pressure_levels, dtype=get_float_dtype())
-        )[::-1]
-        if levels.shape[0] > 1:
-            spacing = float(np.median(np.abs(np.diff(levels))))
-        else:
-            spacing = 1.0
-        self._width = max(self.smooth_width_in_layers * spacing, 1e-6)
-        self._log_levels = jnp.asarray(levels, dtype=atmosphere.dtype)
-        self._log_min = jnp.min(self._log_levels)
-        self._log_max = jnp.max(self._log_levels)
+        self._log_levels = jnp.asarray(
+            np.log10(np.asarray(pressure_levels, dtype=get_float_dtype()))[::-1],
+            dtype=atmosphere.dtype,
+        )
 
     def sigma(self, values, thermal):
         """Cross-section of the cloud deck."""
@@ -748,26 +724,36 @@ class FlatMiePlan(ContributionPlan):
         low = jnp.minimum(top, bottom)
         high = jnp.maximum(top, bottom)
 
-        # Soft replacement for the boolean pressure window of the numpy plan.
-        # Each factor is one inside the deck and decays across one boundary, so
-        # the product is the window; being sigmoids they give a fitted boundary
-        # a continuous derivative, which the piecewise-linear overlap does not.
-        # The layer grid is the traced one the numpy model uses, so this is also
-        # a midpoint rule for the overlap and needs no renormalisation.
-        log_pressure = thermal.log_pressure
-        window = jax.nn.sigmoid((high - log_pressure) / self._width)
-        window = window * jax.nn.sigmoid((log_pressure - low) / self._width)
+        p_left = self._log_levels[:-1]
+        p_right = self._log_levels[1:]
+
+        # The overlap of each layer with ``[low, high]`` is already zero outside
+        # the deck, so the window is just that overlap clipped at zero. An
+        # earlier version also selected the layers with ``searchsorted`` on the
+        # static grid, but that mask is redundant and its jumps at a layer
+        # boundary made the spectrum discontinuous in the cloud-top pressure,
+        # which stalls a gradient fit. Removing it leaves the same forward
+        # values and a continuous (piecewise-linear) dependence on the boundary.
+        window = jnp.clip(
+            jnp.minimum(p_right, high) - jnp.maximum(p_left, low), 0.0, None
+        )
+        # A deck that spans no layer at all leaves nothing to normalise by.
+        # The numpy implementation raises there; a traced program cannot branch
+        # on the value, so an empty window stays an empty window instead of
+        # producing a NaN that would poison the gradient.
+        largest = jnp.max(window)
+        window = window / jnp.where(largest == 0.0, jnp.ones_like(largest), largest)
 
         sigma = window[:, None] * read(values, "flat_mix_ratio")
-        return sigma
+        return sigma[::-1]
 
     def _fallback_surface(self) -> Array:
         """Log10 pressure of the bottom of the atmosphere."""
-        return self._log_min
+        return jnp.min(self._log_levels)
 
     def _fallback_top(self) -> Array:
         """Log10 pressure of the top of the atmosphere."""
-        return self._log_max
+        return jnp.max(self._log_levels)
 
     def _boundary(self, values, name: str, fallback: Array) -> Array:
         """Log10 pressure of a cloud deck boundary.

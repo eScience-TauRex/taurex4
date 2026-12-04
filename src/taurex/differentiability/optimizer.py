@@ -59,7 +59,7 @@ from .model import Atmosphere
 
 Array = jax.Array
 
-_OPTIMIZER_REVISION = "2026-12 smoothed deck + scout proposal"
+_OPTIMIZER_REVISION = "2026-12 exact deck + beta metric + scout proposal"
 """Marker printed at the start of a fit, so a stale cluster install is visible."""
 
 _NON_FINITE_OBJECTIVE = 1e10
@@ -4103,14 +4103,22 @@ class LaplaceOptimizer(Optimizer):
             # annealed precision carries the likelihood curvature from the
             # first non-zero beta, which the particle covariance cannot see;
             # the particle term is blended in precision space so it can refine
-            # the soft directions without erasing the stiff ones.
+            # the soft directions without erasing the stiff ones. Its weight
+            # grows with beta: at low beta the particles are still prior-wide
+            # and their covariance is a noisy, prior-scale matrix that rotates
+            # the stiff direction away from the target, which is what drove the
+            # acceptance to 0.001 on the 4 Dec run. The annealed term alone is
+            # the exact quadratic target there, so the population only takes
+            # over as it actually concentrates near beta = 1.
             annealed = _annealed_metric(beta, covariance_np)
             population = self._particle_metric(
                 np.asarray(state.particles),
                 np.asarray(state.weights),
                 annealed,
             )
-            metric_np = _blend_metric_precision(annealed, population, 0.5)
+            metric_np = _blend_metric_precision(
+                annealed, population, 0.5 * beta
+            )
             log_evidence_variance += max(
                 particles_count / max(ess_value, 1.0) - 1.0, 0.0
             ) / particles_count
@@ -4572,11 +4580,15 @@ class LaplaceOptimizer(Optimizer):
             beta += delta
             # The next stage moves at the new beta. The annealed precision is
             # exact to first order there; the particle covariance is blended in
-            # precision space so it can refine the soft directions without
-            # erasing the stiff likelihood curvature it cannot resolve.
+            # precision space with a weight that grows with beta, so the
+            # prior-wide, noisy early population cannot rotate the stiff
+            # direction away from the target (that is what froze the 4 Dec
+            # ladder at acceptance 0.001).
             annealed = _annealed_metric(beta, covariance_np)
             population = self._particle_metric(positions, weights, annealed)
-            metric_np = _blend_metric_precision(annealed, population, 0.5)
+            metric_np = _blend_metric_precision(
+                annealed, population, 0.5 * beta
+            )
             if rank == 0:
                 self.info(
                     "SMC: stage %d, tempering %.4f, ESS %.0f/%d, acceptance "

@@ -141,22 +141,21 @@ pilot: a short NUTS run from the mode replaces the local Hessian with a sample
 covariance before the sampling chain starts, which captures the global
 correlations the local metric misses.
 
-The flat cloud window is a sigmoid edge at each deck boundary, the same
-construction `LeeMiePlan` uses, rather than a discrete layer mask. The old mask
-jumped the spectrum whenever the fitted cloud top crossed a layer boundary.
-Replacing it with the continuous overlap removed the jump but left a
-piecewise-linear dependence, whose slope still jumps at every layer boundary;
-on the 4 December 50k run that gave a smooth gradient at only 4 of 1011 prior
-draws and stalled both SMC and NUTS. The sigmoid smooths the edge over 1/8 of a
-layer, matches the numpy overlap to `1e-5` relative, and gives the boundary a
-continuous derivative. If the quasi-Newton line search still stalls at a
-residual kink, the fit is
-polished with one Adam run from the same point and the better objective is
-kept; Adam needs no line search and reaches a usable proposal mode even where
-the gradient jumps. The Adam point is only kept when it does not leave a worse
-gradient, and the mode objective gives a finite penalty to a non-evaluable
-model point and clips the gradient, so a single ``nan`` cannot throw the
-optimiser across the prior.
+The flat cloud window is the continuous overlap of each layer with the deck,
+clipped at zero and normalised by the largest overlap, rather than a discrete
+layer mask. The old mask jumped the spectrum whenever the fitted cloud top
+crossed a layer boundary. The overlap agrees with numpy to round-off, which is
+the invariant the retrieval depends on; the dependence on the boundary is
+piecewise linear, so its slope jumps at every layer boundary. That kink is a
+property of the model, and smoothing it was measured to change the depth by up
+to 3.5% for the thick deck this retrieval uses, so it is deliberately **not**
+smoothed (see *Why the gradient samplers were slower than MultiNest*). If the
+quasi-Newton line search stalls at a kink, the fit is polished with one Adam run
+from the same point and the better objective is kept; Adam needs no line search
+and reaches a usable proposal mode even where the gradient jumps. The Adam point
+is only kept when it does not leave a worse gradient, and the mode objective
+gives a finite penalty to a non-evaluable model point and clips the gradient, so
+a single ``nan`` cannot throw the optimiser across the prior.
 
 The tempering schedule uses ``0 * -inf = 0`` for the likelihood exponent. A
 particle the model cannot evaluate has ``log L = -inf``; replacing that with a
@@ -526,27 +525,38 @@ not pay for the rest of it.
 
 The 4 December 50k run made the cause measurable rather than speculative.
 `flat_topP` is a fitted cloud-deck boundary, and the differentiable `FlatMie`
-plan built the deck as the piecewise-linear overlap of each layer with
+plan builds the deck as the piecewise-linear overlap of each layer with
 `[top, bottom]`, normalised by the largest overlap. That overlap is linear in the
 deck top inside a layer and flat outside it, so the spectrum is piecewise linear
 in `flat_topP` with a slope jump at every layer boundary. Almost every prior
-draw puts the top between two layers, so the screen found a smooth gradient at
-only 4 of 1011 draws, with a median gradient of `2.2e6`. The four smooth points
-were isolated low-likelihood draws; the mixture built from them had an importance
-ESS of 1/1024, so SMC fell back to tempering from the prior and spent eight
-stages there. The HMC metric, built from a Hessian at a kink, did not match the
-tempered target, and the step size collapsed. NUTS hit its 64-leapfrog cap on
-every draw for the same reason.
+draw puts the top between two layers, so the gradient screen found only 4 of
+1011 draws below `1e4`, with a median gradient of `2.2e6`. The four smooth
+points were isolated low-likelihood draws; the mixture built from them had an
+importance ESS of 1/1024, so SMC fell back to tempering from the prior and spent
+eight stages there.
 
-The fix is in the model, not the sampler: `FlatMiePlan` now multiplies a sigmoid
-edge at each boundary, exactly as `LeeMiePlan` already does, with a width of
-1/8 of a layer. The forward spectrum still matches the numpy overlap to `1e-5`
-relative on a windowed deck, far below the observational errors, but the deck top
-now has a continuous derivative everywhere. Two tests pin that down: the smoothed
-deck matches the numpy model, and the analytic gradient at a layer boundary
-matches a central difference. With a differentiable deck the mode fit can find
-the basin MultiNest finds, the Laplace covariance describes it, and the scout's
-proposal is built from the high-scoring draws themselves.
+Smoothing the deck is not the fix. A sigmoid midpoint rule was tried and it did
+remove the slope jumps, but it is a different quadrature from numpy's overlap:
+measured against the numpy model it moved the depth by up to 3.5% for the thick
+deck this retrieval uses, while the exact overlap agrees to round-off. That is
+far above the `1e-4` errors, so it changes the likelihood and moves the
+posterior away from MultiNest's. It is reverted; the plan is again the exact
+overlap, and `test_flat_mie_matches_numpy_model` now checks thicknesses from
+`1e-30` to `1.0` at `1e-10` relative so a future "smoothing" cannot silently
+change the model.
+
+The measured failure was in the HMC metric, not in the forward model itself. On
+the smoothed run, and on the exact run before it, the ladder still collapsed at
+low `beta`: stage 2 reported acceptance `0.001` at step size `0.555`, and the
+step shrank to `0.025` while acceptance stayed near zero. The metric there was
+`_annealed_metric(beta, covariance)` blended 50/50 in precision space with the
+particle covariance. At low `beta` the particles are still prior-wide and their
+covariance is a noisy, prior-scale matrix; mixing half of its precision into the
+exact annealed precision rotates the stiff direction away from the target. That
+is why acceptance recovered only when `beta` grew large enough for the annealed
+term to dominate. The blend weight now grows with `beta` (`0.5 * beta`), so the
+annealed precision, which is the exact quadratic target to first order, is used
+on its own at low `beta` and the population only takes over as it concentrates.
 
 The SMC proposal also changed. The scout is an importance-sampling device: it
 needs coverage of the posterior mass, so a low-gradient draw is not a better
@@ -554,7 +564,8 @@ centre than a high-score one. The smooth-only subset is still what seeds the
 gradient fits, but `_scout_proposal_components` now builds its 12 broad
 components from every finite scout draw, ranked by posterior score. Building
 them from the four smooth draws was what made the proposal span 815024 nats and
-keep an ESS of one particle.
+keep an ESS of one particle; the 2048-draw scout now spans 408 nats and the
+gradient screen follows `n_scout` instead of a fixed window.
 
 Two parameterisation aids sit under the samplers. `mode = auto` picks a log
 prior when a parameter's bounds are both positive and span more than two
