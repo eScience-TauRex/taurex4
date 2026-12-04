@@ -59,27 +59,49 @@
 #   JAX_NUTS_EARLY_STOP=1   nuts: stop drawing as soon as the pooled R-hat,
 #                           bulk ESS and divergences pass at a chunk boundary
 #   JAX_NUTS_MIN_DRAWS=100  nuts draws per chain before the early stop may fire
-#   JAX_NUTS_TARGET_ACCEPT=0.8  nuts acceptance rate the warm-up aims for
+#   JAX_NUTS_TARGET_ACCEPT=0.7  nuts acceptance rate the warm-up aims for. The
+#                           50k run ran at an acceptance of 0.90 with no
+#                           divergences, i.e. the step was too conservative;
+#                           0.7 trades some of that margin for fewer leapfrogs
 #   JAX_NUTS_FIND_STEP=1    nuts: let NumPyro choose its initial step size with
 #                           its heuristic instead of starting at one
+#   JAX_NUTS_MIN_DRAWS=64   nuts draws per chain before the early stop may fire
+#   JAX_MPI_RANKS=8         jax samplers: MPI ranks per node, each with 16 of
+#                           the node's cores. 4 ranks/node left ~40% of the
+#                           128 cores idle (a model evaluation uses about 19);
+#                           8 ranks fill the node, and they also spread the
+#                           memory across more processes
 #   JAX_N_STARTS=<ranks>    mode-search starts, defaulting to one per MPI rank.
 #                           The starts are fitted one per rank, so this is one
 #                           start's wall time; smc keeps the distinct basins as
 #                           its mixture and nuts uses the best one
+#   JAX_N_SCOUT=192         prior draws evaluated with a forward pass to choose
+#                           where the fits start. A retrieval likelihood is
+#                           flat over most of the prior, so perturbing the
+#                           input point explores only its neighbourhood; the
+#                           scout finds the basins first. 0 disables it
+#   JAX_FIT_ITERATIONS=400  mode-fit steps for nuts/smc (laplace keeps 200).
+#                           200 stalled at a gradient of order one and the
+#                           Hessian at a stalled point is not the posterior
+#                           curvature; the fit is cheap (one start per rank)
+#   JAX_SMC_FIT_ITERATIONS=400  smc mode-search steps (see above)
 #   JAX_SMC_FIT=lbfgs       smc mode search: lbfgs or adam
-#   JAX_SMC_FIT_ITERATIONS=200  smc mode-search steps; the mode seeds the
-#                           proposal, and 80 steps left it at the gradient
-#                           clip with an unusable proposal
-#   JAX_MPI_RANKS=4         nuts and smc: MPI ranks per node, splitting the
-#                           node's cores; 1 keeps a one-task-per-node layout
 #   JAX_NUM_PARTICLES=1024  smc particles; also its posterior resolution
-#   JAX_SMC_HMC_STEPS=4     smc leapfrogs per particle per stage
+#   JAX_SMC_HMC_STEPS=6     smc leapfrogs per particle per stage. The old 4
+#                           was enough to move a working kernel, but 6 gives the
+#                           post-resampling population more decorrelation for
+#                           50% more sampling time, which is small next to the
+#                           fit and the ladder
 #   JAX_SMC_MAX_STEPS=20    smc stage cap; a ladder that hits it is reported
 #   JAX_SMC_BATCH_SIZE=16   smc particles per vmapped batch; the measured memory
 #                           (11.7 GB/rank at 8) leaves room for twice the batch
 #                           and the extra independent work fills more cores
 #   JAX_START_SCALE=1.0     spread of those starts in unconstrained space
-#   JAX_SMC_MODES=4         distinct modes kept in the smc proposal
+#   JAX_SMC_MODES=8         distinct modes kept in the smc proposal. With
+#                           one start per rank the fit has more basins to offer;
+#                           the extra Hessians are already computed for every
+#                           start, and the mixture weights are posterior
+#                           heights, so a weak component costs little
 #   JAX_SMC_MODE_MERGE=0.5  distance below which two starts are one mode
 #   JAX_PILOT_SAMPLES=0     nuts: NUTS pilot draws blended into the covariance;
 #                           0 disables the pilot (it doubles the sequential NUTS
@@ -148,23 +170,24 @@ JAX_DENSE_MASS=${JAX_DENSE_MASS:-1}
 JAX_NUTS_PROGRESS=${JAX_NUTS_PROGRESS:-0}
 JAX_NUTS_CHUNK=${JAX_NUTS_CHUNK:-32}
 JAX_NUTS_EARLY_STOP=${JAX_NUTS_EARLY_STOP:-1}
-JAX_NUTS_MIN_DRAWS=${JAX_NUTS_MIN_DRAWS:-100}
-JAX_NUTS_TARGET_ACCEPT=${JAX_NUTS_TARGET_ACCEPT:-0.8}
+JAX_NUTS_MIN_DRAWS=${JAX_NUTS_MIN_DRAWS:-64}
+JAX_NUTS_TARGET_ACCEPT=${JAX_NUTS_TARGET_ACCEPT:-0.7}
 JAX_NUTS_FIND_STEP=${JAX_NUTS_FIND_STEP:-1}
+JAX_N_SCOUT=${JAX_N_SCOUT:-192}
 JAX_SMC_FIT=${JAX_SMC_FIT:-lbfgs}
-JAX_SMC_FIT_ITERATIONS=${JAX_SMC_FIT_ITERATIONS:-200}
+JAX_SMC_FIT_ITERATIONS=${JAX_SMC_FIT_ITERATIONS:-400}
 JAX_NUM_PARTICLES=${JAX_NUM_PARTICLES:-1024}
-JAX_SMC_HMC_STEPS=${JAX_SMC_HMC_STEPS:-4}
+JAX_SMC_HMC_STEPS=${JAX_SMC_HMC_STEPS:-6}
 JAX_SMC_MAX_STEPS=${JAX_SMC_MAX_STEPS:-20}
 JAX_N_STARTS=${JAX_N_STARTS:-}
 JAX_START_SCALE=${JAX_START_SCALE:-1.0}
-JAX_SMC_MODES=${JAX_SMC_MODES:-4}
+JAX_SMC_MODES=${JAX_SMC_MODES:-8}
 JAX_SMC_MODE_MERGE=${JAX_SMC_MODE_MERGE:-0.5}
 JAX_PILOT_WARMUP=${JAX_PILOT_WARMUP:-50}
 JAX_PILOT_SAMPLES=${JAX_PILOT_SAMPLES:-0}
 JAX_PILOT_BLEND=${JAX_PILOT_BLEND:-0.5}
 JAX_PRIOR_DOMINATED_SIGMA=${JAX_PRIOR_DOMINATED_SIGMA:-3}
-JAX_MPI_RANKS=${JAX_MPI_RANKS:-4}
+JAX_MPI_RANKS=${JAX_MPI_RANKS:-8}
 
 # nuts and smc shard over MPI ranks. The node logs show a single JAX process
 # uses only about 15-20 of 128 cores: one spectrum is too small to feed the
@@ -209,7 +232,7 @@ fi
 # chain or the proposal, so it stops at a looser gradient and fewer steps.
 case "$JAX_SAMPLER" in
     laplace) JAX_FIT_ITERATIONS=200; JAX_GRAD_TOL=1e-10 ;;
-    *)       JAX_FIT_ITERATIONS=200; JAX_GRAD_TOL=1e-4 ;;
+    *)       JAX_FIT_ITERATIONS=400; JAX_GRAD_TOL=1e-4 ;;
 esac
 
 JAX_BLOCK=
@@ -240,6 +263,7 @@ nuts_chunk = ${JAX_NUTS_CHUNK}
 nuts_early_stop = ${JAX_NUTS_EARLY_STOP}
 nuts_min_draws = ${JAX_NUTS_MIN_DRAWS}
 n_starts = ${JAX_N_STARTS}
+n_scout = ${JAX_N_SCOUT}
 start_scale = ${JAX_START_SCALE}
 pilot_warmup = ${JAX_PILOT_WARMUP}
 pilot_samples = ${JAX_PILOT_SAMPLES}
@@ -260,6 +284,7 @@ smc_metric = hessian
 smc_fit = ${JAX_SMC_FIT}
 smc_max_iterations = ${JAX_SMC_FIT_ITERATIONS}
 n_starts = ${JAX_N_STARTS}
+n_scout = ${JAX_N_SCOUT}
 start_scale = ${JAX_START_SCALE}
 smc_modes = ${JAX_SMC_MODES}
 smc_mode_merge = ${JAX_SMC_MODE_MERGE}

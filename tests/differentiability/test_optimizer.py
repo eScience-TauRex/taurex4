@@ -780,6 +780,8 @@ def test_nuts_chunked_run_resumes_the_chain(taurex_model, observation):
         nuts_min_draws=5,
         nuts_find_step="1",
         nuts_target_accept=0.75,
+        n_starts=2,
+        n_scout=8,
     )
     optimizer.set_model(taurex_model)
     optimizer.set_observed(observation)
@@ -1629,4 +1631,59 @@ def test_nuts_metric_summary_reports_the_warmup_metric():
         False,
     )
     assert summary["metric_condition"] == pytest.approx(1e2)
+
+
+def test_annealed_metric_interpolates_the_precision():
+    """At beta=0 the metric is the prior, at beta=1 the posterior, and the
+    stiff likelihood direction survives any non-zero tempering."""
+    from taurex.differentiability.optimizer import _annealed_metric
+
+    prior_covariance = (np.pi**2 / 3.0) * np.eye(2)
+    posterior_covariance = np.diag([1e-6, 2.0])
+    assert np.allclose(_annealed_metric(0.0, posterior_covariance), prior_covariance)
+    assert np.allclose(
+        _annealed_metric(1.0, posterior_covariance), posterior_covariance
+    )
+    expected = np.linalg.inv(
+        0.5 * np.linalg.inv(prior_covariance)
+        + 0.5 * np.linalg.inv(posterior_covariance)
+    )
+    assert np.allclose(_annealed_metric(0.5, posterior_covariance), expected)
+    # A particle covariance cannot see this 1e-6 direction; the annealed one
+    # must, or the first non-zero tempering stage freezes the HMC.
+    assert _annealed_metric(1e-3, posterior_covariance)[0, 0] < 2e-3
+
+
+def test_blend_metric_precision_keeps_the_stiff_direction():
+    """Blending in precision space keeps a narrow direction a covariance
+    blend would wash out."""
+    from taurex.differentiability.optimizer import _blend_metric_precision
+
+    narrow = np.diag([1e-6, 1.0])
+    wide = np.diag([1e4, 1.0])
+    blended = _blend_metric_precision(narrow, wide, 0.5)
+    assert blended[0, 0] == pytest.approx(2e-6, rel=1e-3)
+    assert blended[1, 1] == pytest.approx(1.0)
+
+
+def test_scout_starts_picks_a_high_posterior_point():
+    """The scout keeps the input point and seeds the fits from better prior draws."""
+    optimizer = LaplaceOptimizer(n_starts=3, n_scout=64, start_scale=1.0)
+    target = jnp.array([1.0, -1.0])
+
+    def log_prior(u):
+        return -jnp.sum(jnp.logaddexp(0.0, u) + jnp.logaddexp(0.0, -u))
+
+    def log_like(u):
+        return -0.5 * jnp.sum(((u - target) / 0.2) ** 2)
+
+    starts = optimizer._scout_starts(
+        jax.random.PRNGKey(0), jnp.zeros(2), log_prior, log_like, jnp.float64
+    )
+    assert starts.shape == (3, 2)
+    assert np.allclose(np.asarray(starts[0]), 0.0)
+    scores = [float(log_prior(point) + log_like(point)) for point in starts]
+    assert scores[1] == max(scores[1:])
+    assert scores[1] > scores[0]
+    assert np.linalg.norm(np.asarray(starts[1]) - np.asarray(target)) < 1.0
 

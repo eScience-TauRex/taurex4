@@ -59,7 +59,7 @@ from .model import Atmosphere
 
 Array = jax.Array
 
-_OPTIMIZER_REVISION = "2026-12 chunked numpyro NUTS"
+_OPTIMIZER_REVISION = "2026-12 annealed SMC metric + prior scout"
 """Marker printed at the start of a fit, so a stale cluster install is visible."""
 
 _NON_FINITE_OBJECTIVE = 1e10
@@ -316,6 +316,127 @@ def _smc_step_update(
         # step size the ladder has built so far.
         return float(np.clip(step_size, _SMC_MIN_STEP, _SMC_MAX_STEP))
     return float(np.clip(updated, _SMC_MIN_STEP, _SMC_MAX_STEP))
+
+
+def _is_positive_definite(matrix: npt.NDArray[np.float64]) -> bool:
+    """Whether a finite symmetric matrix has a strictly positive spectrum."""
+    values = np.asarray(matrix, dtype=float)
+    if not np.all(np.isfinite(values)):
+        return False
+    try:
+        eigenvalues = np.linalg.eigvalsh(0.5 * (values + values.T))
+    except np.linalg.LinAlgError:
+        return False
+    return bool(eigenvalues.size and eigenvalues[0] > 0.0)
+
+
+def _annealed_metric(
+    beta: float,
+    posterior_covariance: npt.NDArray[np.float64],
+    prior_precision: t.Optional[npt.NDArray[np.float64]] = None,
+) -> npt.NDArray[np.float64]:
+    """HMC metric for the tempered target at ``beta``.
+
+    The tempered target is ``p(u) L(u)^beta``. To first order its precision at
+    the mode is ``P_prior + beta P_like``, which is the same linear
+    interpolation of precision as ``(1-beta) P_prior + beta P_posterior``
+    because ``P_posterior = P_prior + P_like``. That is what this builds.
+
+    Why it matters on this retrieval: the radius is constrained by the transit
+    depth with a curvature about ``1e6`` in ``u``, three orders of magnitude
+    above the prior's. A particle population drawn from the prior cannot
+    resolve that curvature, so the empirical particle covariance has no stiff
+    direction at all. At the first non-zero tempering step the target is
+    already stiff there, the HMC step has to collapse to stay stable, and the
+    population stops being rejuvenated. Interpolating the precision keeps the
+    likelihood curvature in the metric from the first stage on.
+
+    Parameters
+    ----------
+    beta:
+        Tempering parameter in ``[0, 1]``
+
+    posterior_covariance:
+        Laplace covariance at the mode, in ``u``
+
+    prior_precision:
+        Precision of the unconstrained prior, by default ``3/pi^2`` times the
+        identity. The u-space prior is the standard logistic whatever the
+        parameter prior is (the cube-to-parameter map is a probability integral
+        transform), and ``3/pi^2`` is also the floor the covariance clipping
+        uses, so the two agree in the directions the data do not constrain.
+
+    Returns
+    -------
+    :obj:`numpy.ndarray`
+        Positive definite metric (inverse mass matrix) for that ``beta``
+    """
+    posterior = np.asarray(posterior_covariance, dtype=float)
+    posterior = 0.5 * (posterior + posterior.T)
+    dimension = posterior.shape[0]
+    if prior_precision is None:
+        prior_precision = (3.0 / np.pi**2) * np.eye(dimension)
+    prior_precision = np.asarray(prior_precision, dtype=float)
+    beta = float(np.clip(beta, 0.0, 1.0))
+    if not _is_positive_definite(posterior):
+        return np.linalg.inv(prior_precision)
+    posterior_precision = np.linalg.inv(posterior)
+    precision = (1.0 - beta) * prior_precision + beta * posterior_precision
+    precision = 0.5 * (precision + precision.T)
+    # A tiny ridge only guards the inversion; it is far below any physical
+    # scale (the stiffest direction has a precision of order 1e6).
+    ridge = 1e-12 * max(float(np.max(np.diag(precision))), 1.0)
+    precision = precision + ridge * np.eye(dimension)
+    metric = np.linalg.inv(precision)
+    metric = 0.5 * (metric + metric.T)
+    if not _is_positive_definite(metric):
+        return posterior if beta >= 0.5 else np.linalg.inv(prior_precision)
+    return metric
+
+
+def _blend_metric_precision(
+    first: npt.NDArray[np.float64],
+    second: npt.NDArray[np.float64],
+    weight_second: float = 0.5,
+) -> npt.NDArray[np.float64]:
+    """Blend two HMC metrics in precision space, not in covariance space.
+
+    The particle covariance is a useful correction in the soft directions, but
+    it cannot see a stiff direction the population has not resolved. Blending
+    covariances lets that missing precision dominate (a wide covariance added
+    to a narrow one is still wide); blending precisions keeps the stiff term
+    and only averages the curvature each estimate actually measures.
+
+    Parameters
+    ----------
+    first:
+        Metric to keep most of
+
+    second:
+        Metric to mix in
+
+    weight_second:
+        Share of ``second``'s precision in the blend
+
+    Returns
+    -------
+    :obj:`numpy.ndarray`
+        Positive definite blend
+    """
+    left = np.asarray(first, dtype=float)
+    right = np.asarray(second, dtype=float)
+    if not _is_positive_definite(left):
+        return right
+    if not _is_positive_definite(right):
+        return left
+    weight = float(np.clip(weight_second, 0.0, 1.0))
+    precision = (1.0 - weight) * np.linalg.inv(left) + weight * np.linalg.inv(
+        right
+    )
+    precision = 0.5 * (precision + precision.T)
+    metric = np.linalg.inv(precision)
+    metric = 0.5 * (metric + metric.T)
+    return metric if _is_positive_definite(metric) else left
 
 
 def _merge_start_shards(
@@ -1034,6 +1155,7 @@ class LaplaceOptimizer(Optimizer):
         sigma_fraction: t.Optional[float] = 0.02,
         sampler: t.Optional[str] = "laplace",
         n_starts: t.Optional[int] = 1,
+        n_scout: t.Optional[int] = 0,
         start_scale: t.Optional[float] = 0.5,
         smc_modes: t.Optional[int] = 1,
         smc_mode_merge: t.Optional[float] = 0.5,
@@ -1191,6 +1313,18 @@ class LaplaceOptimizer(Optimizer):
             so a multi-start costs little more than a single start and escapes
             the local minima a flat retrieval objective is prone to. The
             point with the best posterior is kept.
+
+        n_scout:
+            Number of prior draws evaluated (forward passes only) to choose
+            where the multi-start fits begin (default 0, disabled). A retrieval
+            likelihood is flat over most of the prior, so perturbing the point
+            in the input file by ``start_scale`` explores only its immediate
+            neighbourhood and every fit can land in the same basin. Evaluating
+            the posterior at a few hundred prior draws is cheap - no gradient,
+            no line search - and the best of them, spaced by ``start_scale``,
+            seed the local fits. This is the cheap global exploration that a
+            nested sampler gets for free and a purely local fit does not. The
+            point from the input file is always kept as one start.
 
         start_scale:
             Standard deviation, in unconstrained logit space, of the
@@ -1478,6 +1612,7 @@ class LaplaceOptimizer(Optimizer):
                 self.warning("%s", error)
                 raise
         self.n_starts = max(1, int(n_starts))
+        self.n_scout = max(0, int(n_scout))
         self.start_scale = float(start_scale)
         self.smc_modes = max(1, int(smc_modes))
         self.smc_mode_merge = max(0.0, float(smc_mode_merge))
@@ -2110,10 +2245,17 @@ class LaplaceOptimizer(Optimizer):
 
         if self.n_starts > 1:
             key = jax.random.PRNGKey(0 if self.seed is None else int(self.seed))
-            noise = jax.random.normal(key, (self.n_starts, u.shape[0]), dtype=dtype)
-            # The first start is always the point the input file holds.
-            noise = noise.at[0].set(0.0)
-            starts = u[None, :] + self.start_scale * noise
+            if self.n_scout > 0:
+                starts = self._scout_starts(
+                    key, u, log_prior_u, log_likelihood_u, dtype
+                )
+            else:
+                noise = jax.random.normal(
+                    key, (self.n_starts, u.shape[0]), dtype=dtype
+                )
+                # The first start is always the point the input file holds.
+                noise = noise.at[0].set(0.0)
+                starts = u[None, :] + self.start_scale * noise
         else:
             starts = u[None, :]
 
@@ -3664,13 +3806,7 @@ class LaplaceOptimizer(Optimizer):
         # ``ess_solver`` multiplies this by the particle count, so it is the
         # fraction of the particles that must stay effective, not a count.
         target_ess = self.smc_target_ess
-        metric_np = np.asarray(covariance_np, dtype=float)
-        if start == "prior":
-            # At beta0 the particles are prior draws, so the target they are
-            # moved on is the prior, not the Laplace at the mode. Their own
-            # spread is the metric that matches it; the stage updates refine it
-            # as the likelihood narrows the target.
-            metric_np = self._particle_metric(positions, None, metric_np)
+        metric_np = _annealed_metric(beta0, covariance_np)
 
         def one_stage(
             stage_key: Array,
@@ -3725,6 +3861,9 @@ class LaplaceOptimizer(Optimizer):
             # decorrelates the duplicates without changing the target. The
             # tempered kernel with a zero increment does exactly that.
             key, stage_key = jax.random.split(key)
+            # The move is at beta = 1, so the metric is the posterior one even
+            # when the ladder started lower.
+            metric_np = _annealed_metric(1.0, covariance_np)
             step_size = jnp.asarray([np.exp(log_step)], dtype=dtype)
             state, info = one_stage(
                 stage_key,
@@ -3786,15 +3925,18 @@ class LaplaceOptimizer(Optimizer):
             # particles, so its relative variance is (N / ESS - 1) / N. The
             # stage estimates multiply, which adds their log variances.
             ess_value = 1.0 / float(jnp.sum(state.weights**2))
-            # The metric follows the population: with the weights of the stage
-            # that just finished, the particle covariance describes the target
-            # the next stage has to move on, and it costs one small numpy
-            # reduction per stage rather than a Hessian.
-            metric_np = self._particle_metric(
+            # The metric must match the target the next stage moves on. The
+            # annealed precision carries the likelihood curvature from the
+            # first non-zero beta, which the particle covariance cannot see;
+            # the particle term is blended in precision space so it can refine
+            # the soft directions without erasing the stiff ones.
+            annealed = _annealed_metric(beta, covariance_np)
+            population = self._particle_metric(
                 np.asarray(state.particles),
                 np.asarray(state.weights),
-                metric_np,
+                annealed,
             )
+            metric_np = _blend_metric_precision(annealed, population, 0.5)
             log_evidence_variance += max(
                 particles_count / max(ess_value, 1.0) - 1.0, 0.0
             ) / particles_count
@@ -4040,13 +4182,11 @@ class LaplaceOptimizer(Optimizer):
             return _tempering_increment(log_likelihood, target, max_delta)
 
         raw_hmc = hmc_kernel.build_kernel()
-        metric_np = np.asarray(covariance_np, dtype=float)
-        if start == "prior":
-            # The particles are prior draws, so the prior is the target at
-            # beta0 and its spread is the matching metric. Starting from the
-            # Laplace here is what left the first stage with a step size that
-            # could not move the population.
-            metric_np = self._particle_metric(positions, None, metric_np)
+        # The metric is the annealed precision of the target at ``beta0``, built
+        # from the Laplace covariance. A particle covariance cannot carry the
+        # likelihood curvature at all (the population is prior-wide), and that
+        # is what collapsed the HMC step after the first stage on the 50k run.
+        metric_np = _annealed_metric(beta0, covariance_np)
 
         def local_transition(
             key: Array,
@@ -4163,6 +4303,8 @@ class LaplaceOptimizer(Optimizer):
             positions = positions[indices]
             key, stage_key = jax.random.split(key)
             stage_key = jax.random.fold_in(stage_key, rank)
+            # The polish moves at beta = 1, so its metric is the posterior one.
+            metric_np = _annealed_metric(1.0, covariance_np)
             step_size = jnp.asarray(np.exp(log_step))
             local_new, local_acceptance = local_transition(
                 stage_key,
@@ -4229,13 +4371,6 @@ class LaplaceOptimizer(Optimizer):
                 log_increment - scipy_special.logsumexp(log_increment)
             )
             ess_value = 1.0 / float(np.sum(weights**2))
-            # The metric follows the population, which is global here: no
-            # communication, and no Hessian. It is updated even when the stage
-            # collapsed, because a collapsed stage is exactly where a frozen
-            # metric would keep the next HMC move from recovering the spread;
-            # the weighted covariance is blended with the uniform one and a
-            # near-point spread is rejected inside ``_particle_metric``.
-            metric_np = self._particle_metric(positions, weights, metric_np)
             log_z_variance += (
                 max(particles_count / max(ess_value, 1.0) - 1.0, 0.0)
                 / particles_count
@@ -4261,6 +4396,13 @@ class LaplaceOptimizer(Optimizer):
                 np.log(_smc_step_update(float(np.exp(log_step)), accepted))
             )
             beta += delta
+            # The next stage moves at the new beta. The annealed precision is
+            # exact to first order there; the particle covariance is blended in
+            # precision space so it can refine the soft directions without
+            # erasing the stiff likelihood curvature it cannot resolve.
+            annealed = _annealed_metric(beta, covariance_np)
+            population = self._particle_metric(positions, weights, annealed)
+            metric_np = _blend_metric_precision(annealed, population, 0.5)
             if rank == 0:
                 self.info(
                     "SMC: stage %d, tempering %.4f, ESS %.0f/%d, acceptance "
@@ -4743,8 +4885,13 @@ class LaplaceOptimizer(Optimizer):
         )
         started = time.perf_counter()
         sampler.warmup(run_key, init_params=init_params)
-        warmup_elapsed = time.perf_counter() - started
         warmup_state = sampler.last_state
+        # NumPyro dispatches asynchronously, and reading ``last_state`` is lazy:
+        # without waiting here the line below would report dispatch time and the
+        # gradients would hide inside the first chunk. On the 50k run that hid
+        # about 1.5 h of warm-up.
+        jax.block_until_ready(warmup_state)
+        warmup_elapsed = time.perf_counter() - started
         metric = self._nuts_metric_summary(
             getattr(warmup_state, "adapt_state", None),
             chains_here,
@@ -5543,6 +5690,152 @@ class LaplaceOptimizer(Optimizer):
         # draws would be pure dispatch overhead.
         theta = transform_of(jnp.asarray(draws))
         return np.asarray(theta).copy()
+
+    def _scout_starts(
+        self,
+        key: Array,
+        u0: Array,
+        log_prior_fn: t.Callable[[Array], Array],
+        log_likelihood_fn: t.Callable[[Array], Array],
+        dtype: jnp.dtype,
+    ) -> Array:
+        """Multi-start points from the best of a coarse prior draw.
+
+        The u-space prior is the standard logistic whatever the parameter
+        prior is: ``logit(uniform)`` is therefore an exact prior draw. Each
+        point costs one forward pass and no gradient, and the local fits then
+        refine the best basins. The points are spaced by ``start_scale`` so
+        that similar prior draws do not spend two ranks on the same basin.
+
+        Parameters
+        ----------
+        key:
+            Random key
+
+        u0:
+            Unconstrained vector of the point in the input file, kept as the
+            first start
+
+        log_prior_fn, log_likelihood_fn:
+            Unconstrained log prior and log likelihood, summed into the
+            posterior score the scout ranks by
+
+        dtype:
+            Floating point dtype of the working arrays
+
+        Returns
+        -------
+        :obj:`jax.Array`
+            ``(n_starts, dimension)`` starting points
+        """
+        dimension = int(u0.shape[0])
+        key, draw_key = jax.random.split(key)
+        cube = jax.random.uniform(
+            draw_key,
+            (self.n_scout, dimension),
+            dtype=dtype,
+            minval=1e-3,
+            maxval=1.0 - 1e-3,
+        )
+        points = jax.scipy.special.logit(cube)
+        if self.jitter:
+            key, jitter_key = jax.random.split(key)
+            magnitude = jnp.abs(
+                jax.random.normal(jitter_key, (self.n_scout,), dtype=dtype)
+            )
+            points = points.at[:, dimension - 1].set(
+                jnp.log(jnp.clip(magnitude, 1e-3, None))
+            )
+        # The input point is evaluated with the scout so the log can say whether
+        # the scout actually found something better, without a second compiled
+        # forward pass. It is excluded from the candidate selection below.
+        points = jnp.concatenate([jnp.asarray(u0, dtype=dtype)[None, :], points])
+
+        def score(point: Array) -> Array:
+            total = log_prior_fn(point) + log_likelihood_fn(point)
+            return jnp.where(jnp.isfinite(total), total, -jnp.inf)
+
+        def score_all(values: Array) -> Array:
+            # One point at a time on device: this reuses the single-point
+            # likelihood program the fit already compiles, instead of building
+            # a second batched one just for the scout.
+            return jax.lax.map(score, values, batch_size=1)
+
+        started = time.perf_counter()
+        scores = np.asarray(
+            jax.block_until_ready(
+                jax.jit(score_all, device=self.device)(points)
+            ),
+            dtype=float,
+        )
+        points_np = np.asarray(points, dtype=float)
+        input_score = float(scores[0])
+        finite = np.flatnonzero(np.isfinite(scores))
+        finite = finite[finite >= 1]
+        if finite.size == 0:
+            self.warning(
+                "Mode fit: none of the %d scouted prior draws has a finite "
+                "posterior; falling back to the input point and its jitter",
+                self.n_scout,
+            )
+            noise = np.asarray(
+                jax.random.normal(
+                    key, (self.n_starts - 1, dimension), dtype=dtype
+                )
+            )
+            starts_np = np.vstack(
+                [
+                    np.asarray(u0, dtype=float)[None, :],
+                    np.asarray(u0, dtype=float)[None, :]
+                    + self.start_scale * noise,
+                ]
+            )
+            return jnp.asarray(starts_np, dtype=dtype)
+
+        order = finite[np.argsort(scores[finite])[::-1]]
+        slots = self.n_starts - 1
+        spacing = 0.5 * max(self.start_scale, 0.1)
+        chosen: t.List[npt.NDArray[np.float64]] = []
+        for index in order:
+            candidate = points_np[index]
+            if any(
+                float(np.linalg.norm(candidate - kept)) < spacing
+                for kept in chosen
+            ):
+                continue
+            chosen.append(candidate)
+            if len(chosen) >= slots:
+                break
+        if len(chosen) < slots:
+            # The prior draw was too clustered for the spacing; fill the
+            # remaining ranks with the next best distinct points.
+            for index in order:
+                if len(chosen) >= slots:
+                    break
+                candidate = points_np[index]
+                if any(np.allclose(candidate, kept) for kept in chosen):
+                    continue
+                chosen.append(candidate)
+        if not chosen:
+            chosen = [np.asarray(u0, dtype=float)]
+        starts = np.vstack(
+            [np.asarray(u0, dtype=float)[None, :], np.asarray(chosen, dtype=float)]
+        )
+        # The distributed fit indexes ``starts`` by start number, so the array
+        # must have exactly ``n_starts`` rows even when the prior draw was
+        # almost entirely non-finite.
+        while starts.shape[0] < self.n_starts:
+            starts = np.vstack([starts, starts[-1][None, :]])
+        self.info(
+            "Mode fit: scouted %d prior draws in %.0f s, %d with a finite "
+            "posterior; the best scores %.2f against %.2f at the input point",
+            self.n_scout,
+            time.perf_counter() - started,
+            int(finite.size),
+            float(np.max(scores[finite])),
+            input_score,
+        )
+        return jnp.asarray(starts[: self.n_starts], dtype=dtype)
 
     def _starting_point(
         self, transforms: t.Sequence[PriorTransform], dtype: jnp.dtype
