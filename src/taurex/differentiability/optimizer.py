@@ -59,7 +59,7 @@ from .model import Atmosphere
 
 Array = jax.Array
 
-_OPTIMIZER_REVISION = "2026-12 kink-safe scout + sharded proposal"
+_OPTIMIZER_REVISION = "2026-12 full-scout kink screen"
 """Marker printed at the start of a fit, so a stale cluster install is visible."""
 
 _NON_FINITE_OBJECTIVE = 1e10
@@ -93,14 +93,16 @@ remaining iterations.
 _FIT_PLATEAU_REL_TOL = 1e-6
 """Relative objective improvement that counts as progress in a mode fit."""
 
-_SCOUT_GRADIENT_CAP = 1e3
+_SCOUT_GRADIENT_CAP = 1e4
 """Largest starting gradient a prior-scout point may have.
 
 A prior draw can score well and still sit on a cloud-deck or chemistry edge,
 where the objective has a kink rather than a slope and the L-BFGS line search
-thrashes for thousands of trial points. The first scout run spent more than
-25 minutes in the distributed fit for exactly this reason; the scout now
-evaluates the gradient of its candidates and prefers slopes.
+thrashes. On the 50k fit the kink-dominated candidates had a median gradient of
+``1.8e5`` while the smooth basin is of order one, so ``1e4`` separates them even
+for a draw far from the basin. The first screen looked only at the top 32 by
+score and found zero smooth points; the smooth basin sits below the kink band,
+so the screen now covers the whole scout.
 """
 
 _ADAM_POLISH_STARTS = 4
@@ -6106,9 +6108,13 @@ class LaplaceOptimizer(Optimizer):
         # good score at a kink is a bad starting point, and one bad start holds
         # up the whole distributed fit because every rank waits at the gather.
         # The screen is wider than the start count because on the 50k fit the
-        # entire top of the likelihood was a cloud-deck kink (0 of 32 smooth) and
-        # the smooth basins only appeared further down the score order.
-        candidate_count = min(int(order.size), max(8 * self.n_starts, 128))
+        # entire top of the likelihood is a cloud-deck kink (0 of the first 128
+        # smooth) and the smooth basins only appear further down the score
+        # order. Screening only a window of 128 left the run with the same
+        # kink starts and produced a bit-identical repeat of the collapse to a
+        # spike, so the window now covers the whole scout (up to the 1024
+        # draws the submitter asks for).
+        candidate_count = min(int(order.size), max(16 * self.n_starts, 1024))
         candidates = order[:candidate_count]
 
         def gradient_norm(point: Array) -> Array:

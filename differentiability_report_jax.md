@@ -454,14 +454,20 @@ is several nats, not 0.15.
 
 That is a discontinuous-likelihood hazard: a measure-zero kink can carry an
 enormous likelihood, a gradient method will sit exactly on it, and the
-posterior it implies is not the one a prior sampler sees. The scout now screens
-up to `max(8 * n_starts, 128)` candidates (not 32), and if there is at least one
-smooth candidate it **uses only smooth ones**: the remaining starts are jittered
-copies of the smooth points, never promoted kinks. The smooth scout draws are
+posterior it implies is not the one a prior sampler sees. The first attempt
+screened the top 128 candidates and found **0 smooth points**, then fell back to
+the kinks and reproduced the same collapsed run bit for bit (same stage times,
+same `log Z = 224.442`); the smooth basin simply sits below the kink band, whose
+median gradient in that window was `1.8e5`. The screen now covers the whole
+scout (up to the 1024 draws the submitter asks for; about 63 gradients per rank,
+~10 s) with a cap of `1e4`, which still rejects the kink band. If there is at
+least one smooth candidate it **uses only smooth ones**, and the remaining
+starts are jittered copies of the smooth points, never promoted kinks. The
+smooth scout draws are
 also the ones kept for the proposal components, and the mode summary now prints
-the gradient it ended on (`gradient 1.2e-02 (stopped on a plateau)`). If even 128
-candidates are all kinks, the run says so; in that case the locally smooth part
-of the posterior is not where the likelihood is highest, and a gradient sampler
+the gradient it ended on (`gradient 1.2e-02 (stopped on a plateau)`). If the
+whole scout is kinks, the run says so; in that case the locally smooth part of
+the posterior is not where the likelihood is highest, and a gradient sampler
 cannot be trusted to build its metric there.
 
 The step size of that kernel is adapted multiplicatively, with a bounded gain,
