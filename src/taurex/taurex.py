@@ -394,6 +394,7 @@ def main():  # noqa: C901
 
     from taurex.log import setLogLevel
     from taurex.log.logger import TauRexHandler
+    from taurex.log.logger import TimestampFilter
     from taurex.log.logger import root_logger
     from taurex.mpi import get_rank
     from taurex.output.hdf5 import HDF5Output
@@ -404,8 +405,14 @@ def main():  # noqa: C901
     from .taurexdefs import OutputSize
 
     rh = TauRexHandler()
-    formatter = logging.Formatter("%(name)s - %(levelname)s - %(message)s")
+    # Wall-clock time and elapsed seconds on every line: the elapsed value is
+    # what makes a gap between two messages obvious, and the wall clock ties the
+    # log to the scheduler's timestamps. Both come from ``TimestampFilter``.
+    formatter = logging.Formatter(
+        "%(wall_clock)s [%(elapsed)8.1fs] %(name)s - %(levelname)s - %(message)s"
+    )
     rh.setFormatter(formatter)
+    rh.addFilter(TimestampFilter())
     rh.setLevel(logging.DEBUG)
     root_logger.handlers = []
     root_logger.addHandler(rh)

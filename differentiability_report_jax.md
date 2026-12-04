@@ -217,7 +217,14 @@ the same number of chains; the default is exactly that multiple, one chain per
 rank, which is the cheapest NUTS layout), while laplace only fits and
 broadcasts. The measured single-process load was ~19 cores of 128, so four
 ranks per node left about 40% of the node idle; eight ranks of 16 cores use it
-all. Two nodes halve an SMC ladder or a NUTS run;
+all. Memory is not the limiting resource in the global phase: the mode fit and
+the scout hold one model per rank rather than a particle batch, so the node's
+memory use is lower there while its cores are busy. The scout was the one
+genuinely redundant piece of that phase (every rank evaluated the same draws)
+and is now sharded, which is what lets `n_scout = 1024` cost about 64 draws per
+rank. The SMC stages themselves are core-bound, not memory-bound: a larger
+particle batch would not add cores. Two nodes halve an SMC ladder or a NUTS
+run;
 ``submit.sh`` raises ``smc`` and ``nuts`` to two nodes unless `JAX_MIN_NODES=1` is
 exported, while ``laplace`` keeps the nodes it is given. ``poetry.lock`` has no
 `numpyro`, `jax`, `optax` or `blackjax`: run `poetry lock` first.
@@ -309,6 +316,10 @@ All chunks have one length, so the compiled scan is built once, and a chain that
 converges early stops instead of spending the full budget (`nuts_early_stop`,
 with the pooled R-hat / bulk ESS / divergence test from the diagnostics below at
 every boundary; every rank takes part in the same collective and stops together).
+Every taurex log line now also starts with the wall-clock time and the elapsed
+seconds (`TimestampFilter` in `taurex/log/logger.py`). The chunk and stage lines
+carry their own durations; the prefix is what makes the gaps *between* them,
+and the ones in post-processing, visible.
 
 A condition number far above one in that line is the actual diagnosis: it means
 the Laplace covariance does not describe the posterior and the warm-up had to
@@ -330,12 +341,33 @@ input point, and its best gradient was still 6.4.
 count, so every rank fits one start and the wall time is one start, and the
 fit begins from a **prior scout** (`n_scout`): `n_scout` prior draws are scored
 with forward passes only and the best points, spaced by `start_scale`, seed the
-local fits. A retrieval likelihood is flat over most of the prior, so
+local fits. The scout is sharded over the ranks, so `n_scout = 1024` costs about
+64 draws per rank; every rank used to evaluate the same 192 draws, which made
+the one global phase 16 times more expensive than it needed to be. A retrieval
+likelihood is flat over most of the prior, so
 perturbing the input file explores only its neighbourhood; the scout is the
 cheap global exploration a nested sampler gets for free. `n_scout = 0`
 restores the old starts. The same run also had acceptance 0.90 with no
 divergences, i.e. the step was too conservative, so `nuts_target_accept`
 defaults to 0.7; raise it back if divergences appear.
+
+The first scout run (4 Dec) showed why the mode mattered so much: with 192
+prior draws the best score was **-436**, against **-9241** at the input point,
+a difference of almost 9000 nats. The old fit was therefore being seeded from a
+catastrophically poor point. That run then sat between the distributed-fit
+merge line and the mode summary for more than twenty minutes. The distributed
+L-BFGS had finished; what followed was the **Adam polish**, which ran the full
+iteration budget serially on the fitting rank for *every* stalled start while
+the other ranks waited at the broadcast. With four starts that was a minute;
+with sixteen it is tens of minutes. The polish is now limited to the four
+best-scoring stalled starts and sixty Adam steps, and it is only there to move
+a kink off its edge. Two further bounds keep any fitting tail short: the scout
+now evaluates the gradient of its top candidates and drops anything above
+``_SCOUT_GRADIENT_CAP`` (a kink rather than a slope), and the L-BFGS line
+search is capped at eight trials for the samplers. The fit also stops after ten
+consecutive steps with a relative improvement below ``1e-6``: a plateau above
+the gradient tolerance is the normal ending of a retrieval fit, so the
+iteration limit is no longer the budget.
 
 `dense_mass_matrix` is on by default: the diagonal metric can only rescale
 each whitened coordinate, while a full 11 x 11 mass matrix measures and
@@ -357,12 +389,13 @@ ladder entirely, while a prior ladder pays many more stages for the same
 posterior. The mixture weights are the posterior heights, floored at a fraction
 of an equal share, so a basin the fit did not fully converge on still receives
 particles; the floor changes only the proposal and SMC reweights against the
-true target. The mode search runs one start per rank for 200 steps (eight on
+true target. The mode search runs one start per rank for 250 steps (sixteen on
 the usual layout): cutting it to 80 left the mode at the gradient clip with a
 proposal the importance weights rejected (ESS 1/1024), and the first 80 steps
 are the cheap ones. The starts are independent, so on the 2 x 128 layout they
 are fitted one per rank and merged (see *Cost and parallelism*); the wall time
-of the fit is then one start, not eight. A start whose gradient is still at the
+of the fit is then one start, not sixteen. A start whose gradient is still at
+the
 clip is a kink, not a mode, and is no longer allowed to win the best-start
 selection over a converged one.
 
@@ -388,6 +421,25 @@ the first non-zero stage. The particle covariance is still blended in, but in
 term erase the very direction that caused the collapse. Both the single-rank
 and the sharded ladders use it, and the polish at beta = 1 uses the posterior
 metric.
+
+The 4 Dec run confirmed the metric fix and exposed the remaining one. With the
+annealed metric the ladder now rejuvenates: acceptance rose from 0.004 at stage
+2 to 0.72 at stage 8, the final ESS was 949/1024 (92.7%) instead of 314/1024,
+and the posteriors became broad and multi-peaked. But the proposal was still
+rejected at ESS 1/1024, so the run still tempered from the prior, and its mode
+weights differ from MultiNest's where the posterior is bimodal (the MAP radius
+is 0.915, the median 0.855). A mixture of local Gaussians cannot cover two
+solutions many local sigma apart, and widening every component by 64 does not
+move the ESS off one: the proposal has the wrong support, not the wrong width.
+The scout's draws already cover the posterior region, so the best of them now
+become broad proposal components (`_scout_proposal_components`): their centres
+are the draws themselves, their kernel covariance is their weighted spread plus
+the Laplace covariance (which fills the directions a few draws cannot span at
+the local stiff scale), and their weights are the draw heights with a uniform
+floor. The fitted modes keep half the non-prior mass and the scout components
+the other half. This changes only the proposal, so the importance estimate
+stays exact; it either raises the ESS enough to skip the ladder or leaves the
+run on the prior path it already had.
 
 The step size of that kernel is adapted multiplicatively, with a bounded gain,
 not with Stan's dual averaging. Dual averaging is designed for hundreds of

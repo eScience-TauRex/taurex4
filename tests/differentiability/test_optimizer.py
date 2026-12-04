@@ -920,6 +920,62 @@ def test_smc_recovers_a_one_parameter_posterior(taurex_model, observation):
     assert optimizer.log_evidence_error >= 0.0
 
 
+def test_scout_proposal_components_are_a_defensive_mixture():
+    """The scout's draws become spaced, positive-definite proposal centres."""
+    optimizer = LaplaceOptimizer(n_starts=2, n_scout=16)
+    assert optimizer._scout_proposal_components(np.eye(2)) is None
+    optimizer._scout_points = np.array([[-2.0], [2.0], [-1.9], [1.9]])
+    optimizer._scout_scores = np.array([-10.0, -11.0, -50.0, -60.0])
+    centres, covariance, weights = optimizer._scout_proposal_components(
+        np.array([[1e-4]])
+    )
+    # Two separated clusters survive the spacing, the near-duplicates do not.
+    assert centres.shape == (2, 1)
+    assert covariance.shape == (1, 1)
+    assert np.all(np.linalg.eigvalsh(covariance) > 0.0)
+    assert float(weights.sum()) == pytest.approx(1.0)
+    assert np.all(weights > 0.0)
+
+
+def test_smc_builds_broad_components_from_the_scout(taurex_model, observation):
+    """A scout run feeds broad components into the SMC proposal."""
+    optimizer = LaplaceOptimizer(
+        num_samples=64,
+        sampler="smc",
+        max_iterations=40,
+        n_starts=2,
+        n_scout=32,
+        num_mcmc_steps=1,
+        smc_hmc_steps=2,
+        smc_max_delta=0.5,
+        seed=13,
+    )
+    optimizer.set_model(taurex_model)
+    optimizer.set_observed(observation)
+    optimizer.enable_fit("planet_radius")
+
+    truth = np.array([1.07])
+    optimizer.update_model(truth)
+    atmosphere = Atmosphere(
+        taurex_model, observation, fit_params=optimizer.fitting_parameters
+    )
+    clean = np.asarray(atmosphere.spectrum(jnp.asarray(truth, dtype=jnp.float64)))
+    generator = np.random.default_rng(13)
+    observation._obs_spectrum[:, 1] = clean + generator.normal(0.0, 1e-4, clean.shape)
+    optimizer.update_model(truth)
+    optimizer.compute_fit()
+
+    assert optimizer._scout_points is not None
+    assert optimizer._scout_points.shape[1] == 1
+    assert optimizer._scout_scores is not None
+    samples = optimizer.get_samples(0)
+    weights = optimizer.get_weights(0)
+    assert np.all(np.isfinite(samples))
+    assert float(weights.sum()) == pytest.approx(1.0)
+    assert optimizer.log_evidence is not None
+    assert np.isfinite(optimizer.log_evidence)
+
+
 def test_smc_mode_mixture_keeps_two_basins():
     """A multi-start mixture keeps two separated basins and merges duplicates."""
     optimizer = LaplaceOptimizer(
@@ -1678,7 +1734,12 @@ def test_scout_starts_picks_a_high_posterior_point():
         return -0.5 * jnp.sum(((u - target) / 0.2) ** 2)
 
     starts = optimizer._scout_starts(
-        jax.random.PRNGKey(0), jnp.zeros(2), log_prior, log_like, jnp.float64
+        jax.random.PRNGKey(0),
+        jnp.zeros(2),
+        log_prior,
+        log_like,
+        lambda u: -(log_prior(u) + log_like(u)),
+        jnp.float64,
     )
     assert starts.shape == (3, 2)
     assert np.allclose(np.asarray(starts[0]), 0.0)

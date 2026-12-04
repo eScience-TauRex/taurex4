@@ -75,16 +75,23 @@
 #                           The starts are fitted one per rank, so this is one
 #                           start's wall time; smc keeps the distinct basins as
 #                           its mixture and nuts uses the best one
-#   JAX_N_SCOUT=192         prior draws evaluated with a forward pass to choose
-#                           where the fits start. A retrieval likelihood is
-#                           flat over most of the prior, so perturbing the
-#                           input point explores only its neighbourhood; the
-#                           scout finds the basins first. 0 disables it
-#   JAX_FIT_ITERATIONS=400  mode-fit steps for nuts/smc (laplace keeps 200).
-#                           200 stalled at a gradient of order one and the
-#                           Hessian at a stalled point is not the posterior
-#                           curvature; the fit is cheap (one start per rank)
-#   JAX_SMC_FIT_ITERATIONS=400  smc mode-search steps (see above)
+#   JAX_N_SCOUT=1024        prior draws evaluated with a forward pass to choose
+#                           where the fits start and to build the SMC proposal.
+#                           The scout is sharded over the ranks, so 1024 draws
+#                           cost about 64 per rank: the same wall time as the
+#                           old 192 repeated on every rank. A retrieval
+#                           likelihood is flat over most of the prior, so the
+#                           scout is the cheap global exploration a nested
+#                           sampler gets for free. 0 disables it
+#   JAX_FIT_ITERATIONS=250  mode-fit steps for nuts/smc (laplace keeps 200).
+#                           A sampler only needs the mode to seed its metric,
+#                           not a converged MAP; 250 is plenty from a scout
+#                           start, and the fit now also stops on a plateau
+#   JAX_FIT_LINE_SEARCH=8   line-search trial points per mode-fit step (40 for
+#                           a far start is what turned the first scout run into
+#                           a 25+ minute fit; the scout now screens kinks too,
+#                           and this caps the worst case)
+#   JAX_SMC_FIT_ITERATIONS=250  smc mode-search steps (see above)
 #   JAX_SMC_FIT=lbfgs       smc mode search: lbfgs or adam
 #   JAX_NUM_PARTICLES=1024  smc particles; also its posterior resolution
 #   JAX_SMC_HMC_STEPS=6     smc leapfrogs per particle per stage. The old 4
@@ -173,9 +180,9 @@ JAX_NUTS_EARLY_STOP=${JAX_NUTS_EARLY_STOP:-1}
 JAX_NUTS_MIN_DRAWS=${JAX_NUTS_MIN_DRAWS:-64}
 JAX_NUTS_TARGET_ACCEPT=${JAX_NUTS_TARGET_ACCEPT:-0.7}
 JAX_NUTS_FIND_STEP=${JAX_NUTS_FIND_STEP:-1}
-JAX_N_SCOUT=${JAX_N_SCOUT:-192}
+JAX_N_SCOUT=${JAX_N_SCOUT:-1024}
 JAX_SMC_FIT=${JAX_SMC_FIT:-lbfgs}
-JAX_SMC_FIT_ITERATIONS=${JAX_SMC_FIT_ITERATIONS:-400}
+JAX_SMC_FIT_ITERATIONS=${JAX_SMC_FIT_ITERATIONS:-250}
 JAX_NUM_PARTICLES=${JAX_NUM_PARTICLES:-1024}
 JAX_SMC_HMC_STEPS=${JAX_SMC_HMC_STEPS:-6}
 JAX_SMC_MAX_STEPS=${JAX_SMC_MAX_STEPS:-20}
@@ -231,8 +238,8 @@ fi
 # The mode is the product only for laplace; for a sampler it just seeds the
 # chain or the proposal, so it stops at a looser gradient and fewer steps.
 case "$JAX_SAMPLER" in
-    laplace) JAX_FIT_ITERATIONS=200; JAX_GRAD_TOL=1e-10 ;;
-    *)       JAX_FIT_ITERATIONS=400; JAX_GRAD_TOL=1e-4 ;;
+    laplace) JAX_FIT_ITERATIONS=200; JAX_GRAD_TOL=1e-10; JAX_FIT_LINE_SEARCH=40 ;;
+    *)       JAX_FIT_ITERATIONS=250; JAX_GRAD_TOL=1e-4; JAX_FIT_LINE_SEARCH=8 ;;
 esac
 
 JAX_BLOCK=
@@ -242,6 +249,7 @@ if [ "$SOLVER" = jax ]; then
 sampler = ${JAX_SAMPLER}
 num_samples = ${JAX_NUM_SAMPLES}
 max_iterations = ${JAX_FIT_ITERATIONS}
+max_lbfgs_iterations = ${JAX_FIT_LINE_SEARCH}
 gradient_tolerance = ${JAX_GRAD_TOL}
 prior_dominated_sigma = ${JAX_PRIOR_DOMINATED_SIGMA}"
     case "$JAX_SAMPLER" in

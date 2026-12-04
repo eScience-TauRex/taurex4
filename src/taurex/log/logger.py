@@ -1,5 +1,6 @@
 """Taurex logging module."""
 
+import datetime
 import io
 import logging
 import typing as t
@@ -26,6 +27,29 @@ def setup_log(name: str) -> logging.Logger:
 
     """
     return logging.getLogger(name)
+
+
+class TimestampFilter(logging.Filter):
+    """Attach wall-clock and elapsed time to every log record.
+
+    The default format carried no time at all, which makes a cluster log hard
+    to read: a twenty-minute gap between two lines looks exactly like a
+    twenty-second one. ``wall_clock`` is the local time with milliseconds and
+    ``elapsed`` is seconds since the logging module started, which is close
+    enough to the process start for every bottleneck question this log is
+    asked. The formatter only has to reference the two fields.
+
+    The filter is attached to the handler rather than to the logger so that it
+    also applies to records the plugin emits on the ``taurex.*`` loggers.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Add the timing fields and keep the record."""
+        record.wall_clock = datetime.datetime.fromtimestamp(
+            record.created
+        ).strftime("%H:%M:%S.%f")[:-3]
+        record.elapsed = record.relativeCreated / 1000.0
+        return True
 
 
 class TauRexHandler(logging.StreamHandler):

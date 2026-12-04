@@ -59,7 +59,7 @@ from .model import Atmosphere
 
 Array = jax.Array
 
-_OPTIMIZER_REVISION = "2026-12 annealed SMC metric + prior scout"
+_OPTIMIZER_REVISION = "2026-12 sharded scout + proposal"
 """Marker printed at the start of a fit, so a stale cluster install is visible."""
 
 _NON_FINITE_OBJECTIVE = 1e10
@@ -78,6 +78,48 @@ The unconstrained objective is well scaled (gradients of order one to a
 hundred); a much larger value means the transform or the model has hit a
 non-finite region. Clipping it keeps a single bad evaluation from throwing the
 optimiser across the prior.
+"""
+
+_FIT_PLATEAU_STEPS = 10
+"""Consecutive non-improving steps after which a mode fit is stopped.
+
+A retrieval objective plateaus above any useful gradient tolerance, and the
+L-BFGS line search then keeps taking tiny or zero steps without the gradient
+falling. Ten steps in a row with a relative improvement below
+:data:`_FIT_PLATEAU_REL_TOL` is a plateau, and stopping there saves the
+remaining iterations.
+"""
+
+_FIT_PLATEAU_REL_TOL = 1e-6
+"""Relative objective improvement that counts as progress in a mode fit."""
+
+_SCOUT_GRADIENT_CAP = 1e3
+"""Largest starting gradient a prior-scout point may have.
+
+A prior draw can score well and still sit on a cloud-deck or chemistry edge,
+where the objective has a kink rather than a slope and the L-BFGS line search
+thrashes for thousands of trial points. The first scout run spent more than
+25 minutes in the distributed fit for exactly this reason; the scout now
+evaluates the gradient of its candidates and prefers slopes.
+"""
+
+_ADAM_POLISH_STARTS = 4
+"""Stalled starts the serial Adam polish is allowed to touch.
+
+The polish runs on the fitting rank after the distributed fit, while every
+other rank waits for the broadcast, so its cost must not grow with the start
+count. Only the best-scoring stalled starts can win the best-start selection
+or seed a useful SMC mode.
+"""
+
+_ADAM_POLISH_STEPS = 60
+"""Adam steps in that polish.
+
+A stalled L-BFGS point sits on a kink or a plateau; Adam only has to move it
+off. Sixty steps is enough for that and bounds the serial tail at
+``4 x 60`` model gradients. The old code ran the full iteration budget on
+every stalled start, which with sixteen starts is what kept the 4 Dec run in
+the fit for more than twenty minutes.
 """
 
 _PROFILE_BATCH_BYTES = 8 * 1024 * 1024
@@ -124,6 +166,19 @@ t-Student at the prior scale around the best mode keeps those particles' weights
 finite, at the price of a small loss of efficiency where the local Gaussian was
 already right.
 """
+
+_SMC_SCOUT_COMPONENTS = 12
+"""Broad proposal components built from the best prior-scout draws.
+
+The fitted modes describe one basin each. On the 50k fit the posterior is
+bimodal in the radius and the two solutions lie several local standard
+deviations apart, so a mixture of local Gaussians still had an importance ESS
+of one particle. The scout draws already cover the posterior region itself,
+so they supply components whose support is that region.
+"""
+
+_SMC_SCOUT_MIX = 0.5
+"""Share of the non-prior proposal mass given to those scout components."""
 
 _SMC_MODE_WEIGHT_FLOOR = 0.25
 """Smallest mixture weight of a distinct mode, as a fraction of an equal share.
@@ -1731,6 +1786,17 @@ class LaplaceOptimizer(Optimizer):
         self._log_evidence: t.Optional[float] = None
         self._log_evidence_error: t.Optional[float] = None
         self._smc_parameters: t.Optional[t.Dict[str, t.Any]] = None
+        # The prior scout's draws and scores, kept so the SMC proposal can use
+        # their positions and spread as broad components. ``None`` disables
+        # that path (no scout, or a scout with no finite draw).
+        self._scout_points: t.Optional[npt.NDArray[np.float64]] = None
+        self._scout_scores: t.Optional[npt.NDArray[np.float64]] = None
+        # The scout proposal components are data dependent, so the sharded SMC
+        # must use one rank's copy: XLA reductions can differ in the last bit
+        # between ranks, and the resulting proposal would no longer be the same
+        # on every rank. ``None`` means "build them locally".
+        self._scout_components: t.Optional[t.Tuple] = None
+        self._scout_components_shared = False
         self._nuts_parameters: t.Dict[str, t.Any] = {}
         self._pilot_parameters: t.Optional[t.Dict[str, t.Any]] = None
 
@@ -1874,6 +1940,8 @@ class LaplaceOptimizer(Optimizer):
         self._log_evidence_error = None
         self._smc_parameters = None
         self._pilot_parameters = None
+        self._scout_components = None
+        self._scout_components_shared = False
 
         dtype = jnp.float64
         atmosphere = Atmosphere(
@@ -2104,13 +2172,23 @@ class LaplaceOptimizer(Optimizer):
             zero = jnp.zeros((), dtype=jnp.int32)
 
             def condition(carry):
-                _, _, gradient_norm, steps, _ = carry
-                return (gradient_norm > fit_tolerance) & (
-                    steps < fit_iterations
+                _, _, gradient_norm, steps, _, _, stale = carry
+                return (
+                    (gradient_norm > fit_tolerance)
+                    & (steps < fit_iterations)
+                    & (stale < _FIT_PLATEAU_STEPS)
                 )
 
             def body(carry):
-                u_current, state, gradient_norm, steps, trials = carry
+                (
+                    u_current,
+                    state,
+                    gradient_norm,
+                    steps,
+                    trials,
+                    previous_value,
+                    stale,
+                ) = carry
                 value, gradient = value_and_grad(u_current, state=state)
                 # A non-finite model evaluation can produce an enormous
                 # gradient; clipping it keeps the line search from stepping
@@ -2148,21 +2226,47 @@ class LaplaceOptimizer(Optimizer):
                     new_state,
                     state,
                 )
+                # A plateau above the gradient tolerance is the usual ending of
+                # a retrieval fit. Counting consecutive non-improving steps is
+                # what stops it there instead of at the iteration limit, which
+                # on a far starting point can be thousands of line-search
+                # trials.
+                improvement = previous_value - value
+                threshold = _FIT_PLATEAU_REL_TOL * jnp.maximum(
+                    1.0, jnp.abs(value)
+                )
+                stale_next = jnp.where(
+                    active & (improvement <= threshold),
+                    stale + 1,
+                    jnp.zeros_like(stale),
+                )
                 return (
                     u_next,
                     new_state,
                     new_norm,
                     steps + 1,
                     trials + taken,
+                    value,
+                    stale_next,
                 )
 
             # The initial gradient norm is infinite so that the fit always
-            # takes at least one step, whatever the starting point.
-            return jax.lax.while_loop(
+            # takes at least one step, whatever the starting point. The initial
+            # previous value is infinite so the first step is never a plateau.
+            fitted = jax.lax.while_loop(
                 condition,
                 body,
-                (u0, solver.init(u0), jnp.array(jnp.inf, dtype=dtype), zero, zero),
+                (
+                    u0,
+                    solver.init(u0),
+                    jnp.array(jnp.inf, dtype=dtype),
+                    zero,
+                    zero,
+                    jnp.array(jnp.inf, dtype=dtype),
+                    zero,
+                ),
             )
+            return fitted[:5]
 
         def run_starts(starts: Array) -> t.Tuple[t.Any, ...]:
             """Fit every starting point and return all of them.
@@ -2183,7 +2287,9 @@ class LaplaceOptimizer(Optimizer):
             scores = jax.lax.map(mode_objective, u_maps)
             return u_maps, states, gradient_norms, steps, trials, scores
 
-        def run_starts_adam(starts: Array) -> t.Tuple[t.Any, ...]:
+        def run_starts_adam(
+            starts: Array, iterations: int
+        ) -> t.Tuple[t.Any, ...]:
             """Fit every starting point with Adam instead of L-BFGS.
 
             Adam needs no line search and keeps no curvature history, so the
@@ -2196,6 +2302,11 @@ class LaplaceOptimizer(Optimizer):
             ----------
             starts:
                 Unconstrained starting points
+
+            iterations:
+                Adam steps per start. The mode search passes its full budget;
+                the stall polish passes a small one because it runs serially on
+                the fitting rank.
 
             Returns
             -------
@@ -2218,7 +2329,7 @@ class LaplaceOptimizer(Optimizer):
                     return optax.apply_updates(point, updates), state
 
                 point, _ = jax.lax.fori_loop(
-                    0, fit_iterations, body, (u0, solver.init(u0))
+                    0, iterations, body, (u0, solver.init(u0))
                 )
                 gradient = jnp.clip(
                     jax.grad(mode_objective)(point),
@@ -2237,7 +2348,7 @@ class LaplaceOptimizer(Optimizer):
                 None,
                 gradient_norms,
                 jnp.full(
-                    (starts.shape[0],), fit_iterations, dtype=jnp.int32
+                    (starts.shape[0],), iterations, dtype=jnp.int32
                 ),
                 jnp.zeros((starts.shape[0],), dtype=jnp.int32),
                 scores,
@@ -2247,7 +2358,7 @@ class LaplaceOptimizer(Optimizer):
             key = jax.random.PRNGKey(0 if self.seed is None else int(self.seed))
             if self.n_scout > 0:
                 starts = self._scout_starts(
-                    key, u, log_prior_u, log_likelihood_u, dtype
+                    key, u, log_prior_u, log_likelihood_u, mode_objective, dtype
                 )
             else:
                 noise = jax.random.normal(
@@ -2272,7 +2383,9 @@ class LaplaceOptimizer(Optimizer):
 
         log_likelihood_of = jax.jit(log_like_of, device=self.device)
         solve = jax.jit(
-            run_starts if self.smc_fit == "lbfgs" else run_starts_adam,
+            run_starts
+            if self.smc_fit == "lbfgs"
+            else (lambda values: run_starts_adam(values, fit_iterations)),
             device=self.device,
         )
 
@@ -2472,8 +2585,15 @@ class LaplaceOptimizer(Optimizer):
             fallback_threshold = max(1e-3, 100.0 * fit_tolerance)
             stalled_mask = gradient_norms_np > fallback_threshold
             stalled_norm = float(np.max(gradient_norms_np))
+            stalled_total = int(np.count_nonzero(stalled_mask))
             if self.smc_fit == "lbfgs" and stalled_mask.any():
                 stalled_idx = np.flatnonzero(stalled_mask)
+                # The polish is serial on this rank; every other rank waits at
+                # the broadcast. Only the best-scoring stalled starts can win
+                # the selection or seed a mode, so the rest are not polished.
+                stalled_idx = stalled_idx[
+                    np.argsort(np.asarray(scores_all)[stalled_idx])
+                ][:_ADAM_POLISH_STARTS]
                 adam_started = time.perf_counter()
                 adam_solve = jax.jit(run_starts_adam, device=self.device)
                 (
@@ -2484,7 +2604,10 @@ class LaplaceOptimizer(Optimizer):
                     adam_trials,
                     adam_scores,
                 ) = jax.block_until_ready(
-                    adam_solve(u_maps_all[jnp.asarray(stalled_idx)])
+                    adam_solve(
+                        u_maps_all[jnp.asarray(stalled_idx)],
+                        _ADAM_POLISH_STEPS,
+                    )
                 )
                 self.fit_time += time.perf_counter() - adam_started
                 # Take the Adam point only when it both lowers the objective and
@@ -2509,9 +2632,10 @@ class LaplaceOptimizer(Optimizer):
                     use_adam[accepted] = True
                 self.info(
                     "Mode fit: L-BFGS stalled at gradient %.2e; Adam polish "
-                    "improved %d of %d stalled starts",
+                    "improved %d of %d stalled starts (the %d best-scoring)",
                     stalled_norm,
                     int(accepted.size),
+                    stalled_total,
                     int(stalled_idx.size),
                 )
 
@@ -2554,14 +2678,18 @@ class LaplaceOptimizer(Optimizer):
             # "slow model" and shows whether more than one rank is fitting.
             self.info(
                 "Mode fit on rank %d: %d steps in %.0f s after %.0f s of "
-                "compilation%s",
+                "compilation (%s)",
                 rank,
                 self.iterations,
                 self.fit_time,
                 self.compile_time,
-                ""
+                "converged"
                 if fit_gradient_norm <= fit_tolerance
-                else " (stopped at the step limit)",
+                else (
+                    "stopped at the step limit"
+                    if self.iterations >= fit_iterations
+                    else "stopped on a plateau"
+                ),
             )
             if self.iterations >= fit_iterations and (
                 float(gradient_norm) > fit_tolerance
@@ -2727,6 +2855,9 @@ class LaplaceOptimizer(Optimizer):
                         "covariance_u": np.asarray(covariance_u),
                         "lbfgs_covariance": lbfgs_covariance,
                         "modes": modes,
+                        "scout_components": self._scout_proposal_components(
+                            np.asarray(covariance_u)
+                        ),
                         "map": self._map,
                         "log_likelihood": self._log_likelihood,
                         "log_posterior": self._log_posterior,
@@ -2742,6 +2873,8 @@ class LaplaceOptimizer(Optimizer):
                 covariance_u = jnp.asarray(setup["covariance_u"], dtype=dtype)
                 lbfgs_covariance = setup["lbfgs_covariance"]
                 modes = setup["modes"]
+                self._scout_components = setup["scout_components"]
+                self._scout_components_shared = True
                 self._u_covariance = covariance_u
                 self._map = setup["map"]
                 self._log_likelihood = setup["log_likelihood"]
@@ -3406,6 +3539,34 @@ class LaplaceOptimizer(Optimizer):
                     metric_cov = np.asarray(mode_cov[0], dtype=float)
             else:
                 metric_cov = covariance_np
+            # The fitted modes are local descriptions of one basin each. The
+            # scout has already seen the whole posterior region, so its best
+            # draws become broad components as well; on the 50k fit the local
+            # mixture alone still left an importance ESS of one particle.
+            n_scout_components = 0
+            scout_components = self._scout_components
+            if scout_components is None and not self._scout_components_shared:
+                # Single-rank SMC builds them here; the sharded path received
+                # rank 0's copy so every rank uses the same proposal.
+                scout_components = self._scout_proposal_components(covariance_np)
+            if scout_components is not None:
+                scout_u, scout_cov, scout_weights = scout_components
+                n_scout_components = scout_u.shape[0]
+                mode_weights = mode_weights * (1.0 - _SMC_SCOUT_MIX)
+                mode_u = np.vstack([mode_u, scout_u])
+                mode_cov = np.concatenate(
+                    [
+                        mode_cov,
+                        np.repeat(
+                            scout_cov[None, :, :], n_scout_components, axis=0
+                        ),
+                    ],
+                    axis=0,
+                )
+                mode_weights = np.concatenate(
+                    [mode_weights, _SMC_SCOUT_MIX * scout_weights]
+                )
+                mode_weights = mode_weights / mode_weights.sum()
             # A prior-scale Student-t at the best mode. The prior share alone is
             # spread over the whole prior volume and rarely lands near a narrow
             # posterior; this component is broad enough to cover a sloppy ridge
@@ -3439,11 +3600,13 @@ class LaplaceOptimizer(Optimizer):
             chosen = np.clip(component - 1, 0, mode_count - 1)
             target_count = self.smc_target_ess * particles_count
             polish_count = self.smc_polish_ess * particles_count
-            if n_modes > 1:
+            if n_modes > 1 or n_scout_components:
                 self.info(
-                    "SMC: mixture proposal over %d modes (weights %s) plus a "
-                    "prior-scale component (%.2f); the prior share stays %.2f",
+                    "SMC: mixture proposal over %d fitted modes and %d scout "
+                    "components (weights %s) plus a prior-scale component "
+                    "(%.2f); the prior share stays %.2f",
                     n_modes,
+                    n_scout_components,
                     np.array2string(mode_weights[:-1], precision=3),
                     mode_weights[-1],
                     _SMC_PRIOR_MIX,
@@ -5243,6 +5406,105 @@ class LaplaceOptimizer(Optimizer):
         """Cached Fisher information, filled in by :meth:`fisher_information`."""
         return self._fisher
 
+    def _scout_proposal_components(
+        self, laplace_covariance: npt.NDArray[np.float64]
+    ) -> t.Optional[
+        t.Tuple[
+            npt.NDArray[np.float64],
+            npt.NDArray[np.float64],
+            npt.NDArray[np.float64],
+        ]
+    ]:
+        """Broad proposal components centred on the best scout draws.
+
+        The fitted modes describe one basin each. On the 50k fit the posterior
+        is bimodal in the radius and the two solutions lie many local standard
+        deviations apart, so a mixture of local Gaussians still had an
+        importance ESS of one particle even after widening every component by
+        64: the proposal had the wrong support, not merely the wrong width.
+
+        The prior scout already evaluated a few hundred prior draws. The best
+        of them are spread across the posterior itself, so their positions are
+        a better set of component centres than the fitted modes, and their
+        weighted covariance is a better width. One common kernel covariance is
+        used for all of them (a KDE): the weighted covariance of those draws,
+        plus the Laplace covariance so the directions the draws do not span
+        keep the local stiff scale instead of the prior's.
+
+        Parameters
+        ----------
+        laplace_covariance:
+            Posterior covariance at the fitted mode, used to keep the kernel
+            positive definite and to set the scale of the directions the few
+            scout draws cannot resolve
+
+        Returns
+        -------
+        ``(centres, covariance, weights)`` or ``None`` when there is no usable
+        scout. The weights sum to one over the centres.
+        """
+        if self._scout_points is None or self._scout_scores is None:
+            return None
+        points = np.asarray(self._scout_points, dtype=float)
+        scores = np.asarray(self._scout_scores, dtype=float)
+        finite = np.isfinite(scores)
+        points = points[finite]
+        scores = scores[finite]
+        if points.shape[0] < 2:
+            return None
+
+        order = np.argsort(scores)[::-1]
+        # The same spacing the starts use: two draws that close would spend two
+        # components on the same place. It is much smaller than the separation
+        # of the two radius solutions, so both survive.
+        spacing = 0.5 * max(self.start_scale, 0.1)
+        centres: t.List[npt.NDArray[np.float64]] = []
+        heights: t.List[float] = []
+        for index in order:
+            candidate = points[index]
+            if any(
+                float(np.linalg.norm(candidate - kept)) < spacing
+                for kept in centres
+            ):
+                continue
+            centres.append(candidate)
+            heights.append(float(scores[index]))
+            if len(centres) >= _SMC_SCOUT_COMPONENTS:
+                break
+        if len(centres) < 2:
+            return None
+        centre_array = np.asarray(centres, dtype=float)
+        height_array = np.asarray(heights, dtype=float)
+        weights = np.exp(height_array - np.max(height_array))
+        weights = weights / weights.sum()
+        # Half the mass uniform: the score of a sparse prior draw is noisy and
+        # one lucky draw should not own the whole scout share.
+        weights = 0.5 * weights + 0.5 / weights.size
+        weights = weights / weights.sum()
+
+        mean = np.average(centre_array, axis=0, weights=weights)
+        centred = centre_array - mean
+        covariance = (centred * weights[:, None]).T @ centred
+        covariance = 0.5 * (covariance + covariance.T)
+        laplace = np.asarray(laplace_covariance, dtype=float)
+        covariance = covariance + 0.5 * (laplace + laplace.T)
+        ridge = 1e-12 * max(float(np.trace(covariance)), 1.0)
+        covariance = covariance + ridge * np.eye(covariance.shape[0])
+        if not _is_positive_definite(covariance):
+            return None
+        self.info(
+            "SMC: the scout supplies %d broad proposal components, spanning "
+            "%.0f nats of posterior and %.1f in u across their centres",
+            centre_array.shape[0],
+            float(height_array.max() - height_array.min()),
+            float(
+                np.max(
+                    np.linalg.norm(centre_array - mean, axis=1)
+                )
+            ),
+        )
+        return centre_array, covariance, weights
+
     @staticmethod
     def _particle_metric(
         positions: t.Any,
@@ -5697,6 +5959,7 @@ class LaplaceOptimizer(Optimizer):
         u0: Array,
         log_prior_fn: t.Callable[[Array], Array],
         log_likelihood_fn: t.Callable[[Array], Array],
+        mode_objective: t.Callable[[Array], Array],
         dtype: jnp.dtype,
     ) -> Array:
         """Multi-start points from the best of a coarse prior draw.
@@ -5704,8 +5967,9 @@ class LaplaceOptimizer(Optimizer):
         The u-space prior is the standard logistic whatever the parameter
         prior is: ``logit(uniform)`` is therefore an exact prior draw. Each
         point costs one forward pass and no gradient, and the local fits then
-        refine the best basins. The points are spaced by ``start_scale`` so
-        that similar prior draws do not spend two ranks on the same basin.
+        refine the best basins. The candidates' gradients are then measured
+        with the fit's own ``mode_objective``, which is the compiled gradient
+        the local fit will use as well, so the screen adds no program.
 
         Parameters
         ----------
@@ -5720,6 +5984,10 @@ class LaplaceOptimizer(Optimizer):
             Unconstrained log prior and log likelihood, summed into the
             posterior score the scout ranks by
 
+        mode_objective:
+            Negative log posterior the local fits minimise, used for the
+            gradient screen
+
         dtype:
             Floating point dtype of the working arrays
 
@@ -5729,6 +5997,23 @@ class LaplaceOptimizer(Optimizer):
             ``(n_starts, dimension)`` starting points
         """
         dimension = int(u0.shape[0])
+        from taurex.mpi import allgather
+        from taurex.mpi import get_rank
+        from taurex.mpi import nprocs
+
+        rank = get_rank()
+        size = nprocs()
+        # Only the sharded samplers bring every rank into this method; for the
+        # others the non-root ranks have already returned to the fit broadcast,
+        # so a collective here would deadlock. On the sharded samplers the scout
+        # is split: every rank used to evaluate the same draws, which left the
+        # cheap global phase doing 16x the necessary work while the node's
+        # memory stayed mostly empty.
+        distributed = size > 1 and self.sampler in ("smc", "nuts")
+        # A second fit on the same object must not reuse the first scout's
+        # draws; the proposal only uses them when this run produced them.
+        self._scout_points = None
+        self._scout_scores = None
         key, draw_key = jax.random.split(key)
         cube = jax.random.uniform(
             draw_key,
@@ -5762,16 +6047,38 @@ class LaplaceOptimizer(Optimizer):
             return jax.lax.map(score, values, batch_size=1)
 
         started = time.perf_counter()
-        scores = np.asarray(
-            jax.block_until_ready(
-                jax.jit(score_all, device=self.device)(points)
-            ),
-            dtype=float,
-        )
+        total = int(points.shape[0])
+        if distributed:
+            # Contiguous slices, in rank order: the gather reconstructs the
+            # original order, so every rank derives the same selection.
+            chunk = -(-total // size)
+            start = rank * chunk
+            stop = min(start + chunk, total)
+            if stop > start:
+                local = np.asarray(
+                    jax.block_until_ready(
+                        jax.jit(score_all, device=self.device)(
+                            points[start:stop]
+                        )
+                    ),
+                    dtype=float,
+                )
+            else:
+                local = np.empty(0, dtype=float)
+            scores = np.concatenate(allgather(local))
+        else:
+            scores = np.asarray(
+                jax.block_until_ready(
+                    jax.jit(score_all, device=self.device)(points)
+                ),
+                dtype=float,
+            )
         points_np = np.asarray(points, dtype=float)
         input_score = float(scores[0])
         finite = np.flatnonzero(np.isfinite(scores))
         finite = finite[finite >= 1]
+        self._scout_points = points_np[finite].copy()
+        self._scout_scores = scores[finite].copy()
         if finite.size == 0:
             self.warning(
                 "Mode fit: none of the %d scouted prior draws has a finite "
@@ -5794,6 +6101,87 @@ class LaplaceOptimizer(Optimizer):
 
         order = finite[np.argsort(scores[finite])[::-1]]
         slots = self.n_starts - 1
+        # Screen the candidates by gradient before spending a rank on them: a
+        # good score at a kink is a bad starting point, and one bad start holds
+        # up the whole distributed fit because every rank waits at the gather.
+        candidate_count = min(int(order.size), max(2 * self.n_starts, 24))
+        candidates = order[:candidate_count]
+
+        def gradient_norm(point: Array) -> Array:
+            gradient = jax.grad(mode_objective)(point)
+            finite_gradient = jnp.all(jnp.isfinite(gradient))
+            return jnp.where(
+                finite_gradient,
+                jnp.linalg.norm(gradient, ord=jnp.inf),
+                jnp.inf,
+            )
+
+        def gradient_norms_of(values: Array) -> Array:
+            return jax.lax.map(gradient_norm, values, batch_size=1)
+
+        if distributed:
+            # Same split, same reason: the screen is cheap but was also done in
+            # full on every rank.
+            count = int(candidates.size)
+            grad_chunk = -(-count // size)
+            grad_start = rank * grad_chunk
+            grad_stop = min(grad_start + grad_chunk, count)
+            if grad_stop > grad_start:
+                local_gradients = np.asarray(
+                    jax.block_until_ready(
+                        jax.jit(gradient_norms_of, device=self.device)(
+                            points[jnp.asarray(candidates[grad_start:grad_stop])]
+                        )
+                    ),
+                    dtype=float,
+                )
+            else:
+                local_gradients = np.empty(0, dtype=float)
+            candidate_gradients = np.concatenate(
+                allgather(local_gradients)
+            )
+        else:
+            candidate_gradients = np.asarray(
+                jax.block_until_ready(
+                    jax.jit(gradient_norms_of, device=self.device)(
+                        points[jnp.asarray(candidates)]
+                    )
+                ),
+                dtype=float,
+            )
+        smooth = [
+            int(candidate)
+            for candidate, norm in zip(candidates, candidate_gradients)
+            if np.isfinite(norm) and norm <= _SCOUT_GRADIENT_CAP
+        ]
+        if len(smooth) >= slots:
+            order = np.asarray(smooth, dtype=np.int64)
+            finite_gradients = candidate_gradients[
+                np.isfinite(candidate_gradients)
+            ]
+            median_gradient = (
+                float(np.median(finite_gradients))
+                if finite_gradients.size
+                else float("nan")
+            )
+            self.info(
+                "Mode fit: %d of %d scout candidates have a gradient below "
+                "%.0f (median %.2g); the rest are kinks or prior bounds",
+                len(smooth),
+                int(candidates.size),
+                _SCOUT_GRADIENT_CAP,
+                median_gradient,
+            )
+        else:
+            # Too few smooth points to seed every rank: keep the score order
+            # and let the bounded line search handle the rest.
+            self.warning(
+                "Mode fit: only %d of %d scout candidates have a gradient "
+                "below %.0f; keeping the best-score starts",
+                len(smooth),
+                int(candidates.size),
+                _SCOUT_GRADIENT_CAP,
+            )
         spacing = 0.5 * max(self.start_scale, 0.1)
         chosen: t.List[npt.NDArray[np.float64]] = []
         for index in order:
@@ -5827,9 +6215,11 @@ class LaplaceOptimizer(Optimizer):
         while starts.shape[0] < self.n_starts:
             starts = np.vstack([starts, starts[-1][None, :]])
         self.info(
-            "Mode fit: scouted %d prior draws in %.0f s, %d with a finite "
-            "posterior; the best scores %.2f against %.2f at the input point",
+            "Mode fit: scouted %d prior draws on %d rank(s) in %.0f s, %d "
+            "with a finite posterior; the best scores %.2f against %.2f at "
+            "the input point",
             self.n_scout,
+            size if distributed else 1,
             time.perf_counter() - started,
             int(finite.size),
             float(np.max(scores[finite])),
