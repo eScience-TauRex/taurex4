@@ -14,7 +14,9 @@ __pycache__/
 scratch/
 /examples/tmp/
 .venv/
+.venv_jax/
 .docs-preview/
 .github/copilot-instructions.md
 test_run/
 some_results/
+CLUSTER/

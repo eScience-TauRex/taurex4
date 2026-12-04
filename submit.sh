@@ -108,16 +108,23 @@
 #                           samples than MultiNest's 302 live points, so it is
 #                           not the lever for posterior shape; raise it only if
 #                           the shape is right and the tails are noisy
-#   JAX_SMC_HMC_STEPS=6     smc leapfrogs per particle per stage. The old 4
-#                           was enough to move a working kernel, but 6 gives the
-#                           post-resampling population more decorrelation for
-#                           50% more sampling time, which is small next to the
-#                           fit and the ladder
+#   JAX_SMC_HMC_STEPS=16    smc leapfrogs per particle per stage. The 4 Dec
+#                           working run used 16 with step 0.02: acceptance
+#                           0.26-0.58, final ESS 87%, and no collapsed stage.
+#                           Six is cheaper but was only measured with the old
+#                           step-size collapse, so 16 is the safe default
 #   JAX_SMC_MCMC_STEPS=1    smc HMC transitions per particle per stage. One is
 #                           enough when the metric is right; raise to 2 if the
 #                           acceptance is high but the posterior still looks
 #                           like a set of duplicates, since every transition
 #                           costs another smc_hmc_steps gradients
+#   JAX_SMC_STEP_SIZE=0.02  smc initial HMC step, in whitened units. A step of
+#                           0.5 is rejected by ~100% at the first finite beta,
+#                           and the 3-4 stages spent shrinking it are stages in
+#                           which the particles do not move. Starting at 0.02
+#                           gave acceptance 0.92 at stage 2 and a healthy
+#                           ladder; keep smc_hmc_steps at 16 so the trajectory
+#                           is still long enough
 #   JAX_SMC_MAX_STEPS=20    smc stage cap; a ladder that hits it is reported
 #   JAX_SMC_BATCH_SIZE=16   smc particles per vmapped batch; the measured memory
 #                           (11.7 GB/rank at 8) leaves room for twice the batch
@@ -203,8 +210,9 @@ JAX_N_SCOUT=${JAX_N_SCOUT:-2048}
 JAX_SMC_FIT=${JAX_SMC_FIT:-lbfgs}
 JAX_SMC_FIT_ITERATIONS=${JAX_SMC_FIT_ITERATIONS:-250}
 JAX_NUM_PARTICLES=${JAX_NUM_PARTICLES:-1024}
-JAX_SMC_HMC_STEPS=${JAX_SMC_HMC_STEPS:-6}
+JAX_SMC_HMC_STEPS=${JAX_SMC_HMC_STEPS:-16}
 JAX_SMC_MCMC_STEPS=${JAX_SMC_MCMC_STEPS:-1}
+JAX_SMC_STEP_SIZE=${JAX_SMC_STEP_SIZE:-0.02}
 JAX_SMC_MAX_STEPS=${JAX_SMC_MAX_STEPS:-20}
 JAX_N_STARTS=${JAX_N_STARTS:-}
 JAX_START_SCALE=${JAX_START_SCALE:-1.0}
@@ -320,7 +328,7 @@ smc_target_ess = 0.2
 smc_polish_ess = 0.15
 smc_max_delta = 0.5
 smc_max_steps = ${JAX_SMC_MAX_STEPS}
-smc_step_size = 0.5
+smc_step_size = ${JAX_SMC_STEP_SIZE}
 smc_batch_size = ${JAX_SMC_BATCH_SIZE}" ;;
     esac
     JAX_BLOCK="${JAX_BLOCK}
