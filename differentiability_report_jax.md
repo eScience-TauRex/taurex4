@@ -141,12 +141,16 @@ pilot: a short NUTS run from the mode replaces the local Hessian with a sample
 covariance before the sampling chain starts, which captures the global
 correlations the local metric misses.
 
-The flat cloud window is the continuous overlap of each layer with the deck,
-clipped at zero, rather than a discrete layer mask. The old mask jumped the
-spectrum whenever the fitted cloud top crossed a layer boundary, which stalled
-the gradient fit and made NUTS trajectories long on that parameter; the overlap
-has the same forward value and a continuous, piecewise-linear dependence on the
-boundary. If the quasi-Newton line search still stalls at a kink, the fit is
+The flat cloud window is a sigmoid edge at each deck boundary, the same
+construction `LeeMiePlan` uses, rather than a discrete layer mask. The old mask
+jumped the spectrum whenever the fitted cloud top crossed a layer boundary.
+Replacing it with the continuous overlap removed the jump but left a
+piecewise-linear dependence, whose slope still jumps at every layer boundary;
+on the 4 December 50k run that gave a smooth gradient at only 4 of 1011 prior
+draws and stalled both SMC and NUTS. The sigmoid smooths the edge over 1/8 of a
+layer, matches the numpy overlap to `1e-5` relative, and gives the boundary a
+continuous derivative. If the quasi-Newton line search still stalls at a
+residual kink, the fit is
 polished with one Adam run from the same point and the better objective is
 kept; Adam needs no line search and reaches a usable proposal mode even where
 the gradient jumps. The Adam point is only kept when it does not leave a worse
@@ -213,15 +217,16 @@ and 128 threads on one spectrum mostly contend, so the samplers are laid out as
 several MPI ranks per node (`JAX_MPI_RANKS`, default 8, each with 16 of the
 node's cores): SMC splits the particle axis and NUTS splits the chains
 (`num_chains` must be a multiple of `nodes * JAX_MPI_RANKS`, so every rank draws
-the same number of chains; the default is exactly that multiple, one chain per
-rank, which is the cheapest NUTS layout), while laplace only fits and
+the same number of chains; the default is two chains per rank, because NumPyro
+vectorises them and one chain per rank walks the model sequentially), while
+laplace only fits and
 broadcasts. The measured single-process load was ~19 cores of 128, so four
 ranks per node left about 40% of the node idle; eight ranks of 16 cores use it
 all. Memory is not the limiting resource in the global phase: the mode fit and
 the scout hold one model per rank rather than a particle batch, so the node's
 memory use is lower there while its cores are busy. The scout was the one
 genuinely redundant piece of that phase (every rank evaluated the same draws)
-and is now sharded, which is what lets `n_scout = 1024` cost about 64 draws per
+and is now sharded, which is what lets `n_scout = 2048` cost about 128 draws per
 rank. The SMC stages themselves are core-bound, not memory-bound: a larger
 particle batch would not add cores. Two nodes halve an SMC ladder or a NUTS
 run;
@@ -341,8 +346,8 @@ input point, and its best gradient was still 6.4.
 count, so every rank fits one start and the wall time is one start, and the
 fit begins from a **prior scout** (`n_scout`): `n_scout` prior draws are scored
 with forward passes only and the best points, spaced by `start_scale`, seed the
-local fits. The scout is sharded over the ranks, so `n_scout = 1024` costs about
-64 draws per rank; every rank used to evaluate the same 192 draws, which made
+local fits. The scout is sharded over the ranks, so `n_scout = 2048` costs about
+128 draws per rank; every rank used to evaluate the same 192 draws, which made
 the one global phase 16 times more expensive than it needed to be. A retrieval
 likelihood is flat over most of the prior, so
 perturbing the input file explores only its neighbourhood; the scout is the
@@ -382,7 +387,9 @@ sampler that returns `log Z`. A stage costs
 `num_mcmc_steps * num_particles * (smc_hmc_steps + 1)` gradients, plus one
 likelihood sweep to choose the tempering increment and one to reweight, so its
 cost is `stages * particles` and its posterior resolution is the particle count.
-128 particles is cheap but coarse; 512-1024 is the range for a final run. Start
+128 particles is cheap but coarse; 512-1024 is the range for a final run, and
+1024 is already more effective samples than MultiNest's 302 live points, so it
+is not the lever for the shape of the posterior. Start
 it from the modes (`smc_start = laplace`, `smc_fit = lbfgs`) and let the
 multi-start feed `smc_modes`: a mixture that covers the second basin skips the
 ladder entirely, while a prior ladder pays many more stages for the same
@@ -494,17 +501,60 @@ left as weaker duplicates.
 from a mixture of up to 8 fitted modes and 12 scout-seeded components with a
 6-leapfrog HMC kernel over 8 ranks per node (16 ranks, all 128 cores of a
 node), and
-`... jax nuts` runs 2000 draws over one chain per rank (16 chains on sixteen
-ranks), a 250-step warm-up, a dense mass matrix, 32-draw chunks, target
+`... jax nuts` runs 2000 draws over two chains per rank (32 chains on sixteen
+ranks), a 100-step warm-up, a dense mass matrix, 32-draw chunks, target
 acceptance 0.7 and the early stop on. Eight ranks per node rather than four is
 the utilisation fix: one model evaluation uses about 19 of the 128 cores, so
 four ranks left ~40% of the node idle, while eight ranks of 16 cores each use
-all of it at the same or lower wall time per gradient. One chain per rank is
-still the cheapest NUTS layout: extra chains only add warm-up work, because
-the vectorised batch is not free in wall time. The 800-draw default of earlier
-revisions gave 50 draws per chain, which cannot reach the bulk ESS of 400 the
-convergence report requires; the current budget can, and the early stop means
-a converged run does not pay for the rest of it.
+all of it at the same or lower wall time per gradient.
+
+The NUTS chain layout is the other measured fix. With one chain per rank NumPyro
+takes its `sequential` path, and a trajectory step costs about 0.22 s on the
+R50k model; the SMC kernel, which batches 16 particles on the same rank, does a
+model gradient in about 0.016 s. Two chains per rank let NumPyro vectorise them
+(`chain_method = "vectorized"`) and amortise that walk, so the warm-up and the
+draws cost far less wall time for the same number of leapfrogs. Two, not four, is
+the memory-safe multiplier on this fit: four chains would roughly double the
+node's peak again. The warm-up is 100 steps rather than 250 because the Laplace
+whitening already sets the geometry and the old 250 steps at the 64-leapfrog cap
+took 58 minutes on their own. The 800-draw default of earlier revisions gave 50
+draws per chain, which cannot reach the bulk ESS of 400 the convergence report
+requires; the current budget can, and the early stop means a converged run does
+not pay for the rest of it.
+
+## Why the gradient samplers were slower than MultiNest
+
+The 4 December 50k run made the cause measurable rather than speculative.
+`flat_topP` is a fitted cloud-deck boundary, and the differentiable `FlatMie`
+plan built the deck as the piecewise-linear overlap of each layer with
+`[top, bottom]`, normalised by the largest overlap. That overlap is linear in the
+deck top inside a layer and flat outside it, so the spectrum is piecewise linear
+in `flat_topP` with a slope jump at every layer boundary. Almost every prior
+draw puts the top between two layers, so the screen found a smooth gradient at
+only 4 of 1011 draws, with a median gradient of `2.2e6`. The four smooth points
+were isolated low-likelihood draws; the mixture built from them had an importance
+ESS of 1/1024, so SMC fell back to tempering from the prior and spent eight
+stages there. The HMC metric, built from a Hessian at a kink, did not match the
+tempered target, and the step size collapsed. NUTS hit its 64-leapfrog cap on
+every draw for the same reason.
+
+The fix is in the model, not the sampler: `FlatMiePlan` now multiplies a sigmoid
+edge at each boundary, exactly as `LeeMiePlan` already does, with a width of
+1/8 of a layer. The forward spectrum still matches the numpy overlap to `1e-5`
+relative on a windowed deck, far below the observational errors, but the deck top
+now has a continuous derivative everywhere. Two tests pin that down: the smoothed
+deck matches the numpy model, and the analytic gradient at a layer boundary
+matches a central difference. With a differentiable deck the mode fit can find
+the basin MultiNest finds, the Laplace covariance describes it, and the scout's
+proposal is built from the high-scoring draws themselves.
+
+The SMC proposal also changed. The scout is an importance-sampling device: it
+needs coverage of the posterior mass, so a low-gradient draw is not a better
+centre than a high-score one. The smooth-only subset is still what seeds the
+gradient fits, but `_scout_proposal_components` now builds its 12 broad
+components from every finite scout draw, ranked by posterior score. Building
+them from the four smooth draws was what made the proposal span 815024 nats and
+keep an ESS of one particle.
 
 Two parameterisation aids sit under the samplers. `mode = auto` picks a log
 prior when a parameter's bounds are both positive and span more than two

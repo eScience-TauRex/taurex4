@@ -36,14 +36,20 @@
 #                           chain. 3000 was the old budget; at ~7 leapfrogs per
 #                           draw a pooled ESS of 400 is reached well before it,
 #                           and nuts_early_stop stops the run there anyway
-#   JAX_NUM_CHAINS=<ranks>  nuts chains, defaulting to one per MPI rank. A
-#                           rank runs its chains in one vectorised batch, but
-#                           the batch is not free in wall time, so the cheapest
-#                           layout is one chain per rank: same draws, no batch
-#                           overhead, every rank busy
-#   JAX_NUM_WARMUP=250      nuts warm-up steps per chain. The Laplace
-#                           whitening already sets the geometry; the warm-up
-#                           only refines the step size and dense mass matrix
+#   JAX_NUM_CHAINS=2*ranks  nuts chains, two per MPI rank. NumPyro vectorises
+#                           the chains on a rank, so two chains share one walk
+#                           over the model instead of two sequential ones; that
+#                           is the measured difference between nuts at 0.22 s
+#                           per gradient (one chain) and smc at 0.016 s
+#                           (16 particles per batch). Two is the memory-safe
+#                           multiplier: four chains per rank would double the
+#                           node's peak again
+#   JAX_NUM_WARMUP=100      nuts warm-up steps per chain. The Laplace
+#                           whitening already sets the geometry, so the warm-up
+#                           only refines the step size and dense mass matrix.
+#                           At the 64-leapfrog cap the old 250 steps cost 58 min
+#                           on their own; 100 keeps the adaptation and fits the
+#                           node budget
 #   JAX_MAX_NUM_DOUBLINGS=6 nuts trajectory cap, at most 2**6 leapfrogs
 #   JAX_DENSE_MASS=1        nuts: adapt a dense mass matrix. The diagonal form
 #                           cannot undo a Laplace covariance that got the
@@ -58,14 +64,16 @@
 #                           divergences and ETA as the run goes
 #   JAX_NUTS_EARLY_STOP=1   nuts: stop drawing as soon as the pooled R-hat,
 #                           bulk ESS and divergences pass at a chunk boundary
-#   JAX_NUTS_MIN_DRAWS=100  nuts draws per chain before the early stop may fire
+#   JAX_NUTS_MIN_DRAWS=32  nuts draws per chain before the early stop may fire.
+#                           2000 draws over 32 chains is 62 per chain, so 32
+#                           lets the 62-draw boundary report R-hat and ESS
+#                           (a 64 threshold would skip the report entirely)
 #   JAX_NUTS_TARGET_ACCEPT=0.7  nuts acceptance rate the warm-up aims for. The
 #                           50k run ran at an acceptance of 0.90 with no
 #                           divergences, i.e. the step was too conservative;
 #                           0.7 trades some of that margin for fewer leapfrogs
 #   JAX_NUTS_FIND_STEP=1    nuts: let NumPyro choose its initial step size with
 #                           its heuristic instead of starting at one
-#   JAX_NUTS_MIN_DRAWS=64   nuts draws per chain before the early stop may fire
 #   JAX_MPI_RANKS=8         jax samplers: MPI ranks per node, each with 16 of
 #                           the node's cores. 4 ranks/node left ~40% of the
 #                           128 cores idle (a model evaluation uses about 19);
@@ -75,14 +83,17 @@
 #                           The starts are fitted one per rank, so this is one
 #                           start's wall time; smc keeps the distinct basins as
 #                           its mixture and nuts uses the best one
-#   JAX_N_SCOUT=1024        prior draws evaluated with a forward pass to choose
+#   JAX_N_SCOUT=2048        prior draws evaluated with a forward pass to choose
 #                           where the fits start and to build the SMC proposal.
-#                           The scout is sharded over the ranks, so 1024 draws
-#                           cost about 64 per rank: the same wall time as the
-#                           old 192 repeated on every rank. A retrieval
-#                           likelihood is flat over most of the prior, so the
-#                           scout is the cheap global exploration a nested
-#                           sampler gets for free. 0 disables it
+#                           The scout is sharded over the ranks, so 2048 draws
+#                           cost about 128 per rank and roughly a minute; the
+#                           gradient screen covers the whole scout too. A
+#                           retrieval likelihood is flat over most of the prior,
+#                           so the scout is the cheap global exploration a
+#                           nested sampler gets for free. More draws give the
+#                           SMC mixture centres closer to the posterior, which
+#                           is what lets the ladder start above beta=0. 0
+#                           disables it
 #   JAX_FIT_ITERATIONS=250  mode-fit steps for nuts/smc (laplace keeps 200).
 #                           A sampler only needs the mode to seed its metric,
 #                           not a converged MAP; 250 is plenty from a scout
@@ -93,12 +104,20 @@
 #                           and this caps the worst case)
 #   JAX_SMC_FIT_ITERATIONS=250  smc mode-search steps (see above)
 #   JAX_SMC_FIT=lbfgs       smc mode search: lbfgs or adam
-#   JAX_NUM_PARTICLES=1024  smc particles; also its posterior resolution
+#   JAX_NUM_PARTICLES=1024  smc particles. This is already more effective
+#                           samples than MultiNest's 302 live points, so it is
+#                           not the lever for posterior shape; raise it only if
+#                           the shape is right and the tails are noisy
 #   JAX_SMC_HMC_STEPS=6     smc leapfrogs per particle per stage. The old 4
 #                           was enough to move a working kernel, but 6 gives the
 #                           post-resampling population more decorrelation for
 #                           50% more sampling time, which is small next to the
 #                           fit and the ladder
+#   JAX_SMC_MCMC_STEPS=1    smc HMC transitions per particle per stage. One is
+#                           enough when the metric is right; raise to 2 if the
+#                           acceptance is high but the posterior still looks
+#                           like a set of duplicates, since every transition
+#                           costs another smc_hmc_steps gradients
 #   JAX_SMC_MAX_STEPS=20    smc stage cap; a ladder that hits it is reported
 #   JAX_SMC_BATCH_SIZE=16   smc particles per vmapped batch; the measured memory
 #                           (11.7 GB/rank at 8) leaves room for twice the batch
@@ -171,20 +190,21 @@ fi
 # ---------------- sampler budget ----------------
 JAX_NUM_SAMPLES=${JAX_NUM_SAMPLES:-2000}
 JAX_NUM_CHAINS=${JAX_NUM_CHAINS:-}
-JAX_NUM_WARMUP=${JAX_NUM_WARMUP:-250}
+JAX_NUM_WARMUP=${JAX_NUM_WARMUP:-100}
 JAX_MAX_NUM_DOUBLINGS=${JAX_MAX_NUM_DOUBLINGS:-6}
 JAX_DENSE_MASS=${JAX_DENSE_MASS:-1}
 JAX_NUTS_PROGRESS=${JAX_NUTS_PROGRESS:-0}
 JAX_NUTS_CHUNK=${JAX_NUTS_CHUNK:-32}
 JAX_NUTS_EARLY_STOP=${JAX_NUTS_EARLY_STOP:-1}
-JAX_NUTS_MIN_DRAWS=${JAX_NUTS_MIN_DRAWS:-64}
+JAX_NUTS_MIN_DRAWS=${JAX_NUTS_MIN_DRAWS:-32}
 JAX_NUTS_TARGET_ACCEPT=${JAX_NUTS_TARGET_ACCEPT:-0.7}
 JAX_NUTS_FIND_STEP=${JAX_NUTS_FIND_STEP:-1}
-JAX_N_SCOUT=${JAX_N_SCOUT:-1024}
+JAX_N_SCOUT=${JAX_N_SCOUT:-2048}
 JAX_SMC_FIT=${JAX_SMC_FIT:-lbfgs}
 JAX_SMC_FIT_ITERATIONS=${JAX_SMC_FIT_ITERATIONS:-250}
 JAX_NUM_PARTICLES=${JAX_NUM_PARTICLES:-1024}
 JAX_SMC_HMC_STEPS=${JAX_SMC_HMC_STEPS:-6}
+JAX_SMC_MCMC_STEPS=${JAX_SMC_MCMC_STEPS:-1}
 JAX_SMC_MAX_STEPS=${JAX_SMC_MAX_STEPS:-20}
 JAX_N_STARTS=${JAX_N_STARTS:-}
 JAX_START_SCALE=${JAX_START_SCALE:-1.0}
@@ -221,12 +241,12 @@ if [ -z "$JAX_SMC_BATCH_SIZE" ]; then
     [ "$MULTI_RANK" = 1 ] && JAX_SMC_BATCH_SIZE=16 || JAX_SMC_BATCH_SIZE=32
 fi
 
-# Every rank samples chains_here = num_chains/total_ranks, so the chains must
-# divide over all ranks: a remainder would give some ranks an empty (or larger)
-# shard, and the pooled diagnostics assume every chain was drawn. One chain per
-# rank is the cheapest layout, so both defaults follow the rank count.
+# Every rank samples chains_here = num_chains/total_ranks. Two chains per rank
+# are vectorised together, which is what amortises the model walk; the chains
+# must still divide over the ranks so every rank draws the same count. smc does
+# not use this variable.
 JAX_TOTAL_RANKS=$((NODES * JAX_MPI_RANKS))
-JAX_NUM_CHAINS=${JAX_NUM_CHAINS:-$JAX_TOTAL_RANKS}
+JAX_NUM_CHAINS=${JAX_NUM_CHAINS:-$((2 * JAX_TOTAL_RANKS))}
 JAX_N_STARTS=${JAX_N_STARTS:-$JAX_TOTAL_RANKS}
 if [ "$SOLVER" = jax ] && [ "$JAX_SAMPLER" = nuts ] \
     && [ $((JAX_NUM_CHAINS % JAX_TOTAL_RANKS)) -ne 0 ]; then
@@ -285,7 +305,7 @@ pilot_blend = ${JAX_PILOT_BLEND}" ;;
             # saves a NUTS compile.
             JAX_BLOCK="${JAX_BLOCK}
 num_particles = ${JAX_NUM_PARTICLES}
-num_mcmc_steps = 1
+num_mcmc_steps = ${JAX_SMC_MCMC_STEPS}
 smc_hmc_steps = ${JAX_SMC_HMC_STEPS}
 smc_start = laplace
 smc_metric = hessian

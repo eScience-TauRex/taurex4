@@ -59,7 +59,7 @@ from .model import Atmosphere
 
 Array = jax.Array
 
-_OPTIMIZER_REVISION = "2026-12 full-scout kink screen"
+_OPTIMIZER_REVISION = "2026-12 smoothed deck + scout proposal"
 """Marker printed at the start of a fit, so a stale cluster install is visible."""
 
 _NON_FINITE_OBJECTIVE = 1e10
@@ -1793,6 +1793,12 @@ class LaplaceOptimizer(Optimizer):
         # that path (no scout, or a scout with no finite draw).
         self._scout_points: t.Optional[npt.NDArray[np.float64]] = None
         self._scout_scores: t.Optional[npt.NDArray[np.float64]] = None
+        # Every finite prior draw, not only the smooth ones the mode fit keeps.
+        # The SMC proposal is an importance sampler: it needs coverage of the
+        # posterior mass, so a kink is a perfectly good proposal centre. The
+        # smooth subset exists for the gradient fit, where a kink is useless.
+        self._scout_proposal_points: t.Optional[npt.NDArray[np.float64]] = None
+        self._scout_proposal_scores: t.Optional[npt.NDArray[np.float64]] = None
         # The scout proposal components are data dependent, so the sharded SMC
         # must use one rank's copy: XLA reductions can differ in the last bit
         # between ranks, and the resulting proposal would no longer be the same
@@ -1944,6 +1950,8 @@ class LaplaceOptimizer(Optimizer):
         self._pilot_parameters = None
         self._scout_components = None
         self._scout_components_shared = False
+        self._scout_proposal_points = None
+        self._scout_proposal_scores = None
 
         dtype = jnp.float64
         atmosphere = Atmosphere(
@@ -5448,8 +5456,18 @@ class LaplaceOptimizer(Optimizer):
         """
         if self._scout_points is None or self._scout_scores is None:
             return None
-        points = np.asarray(self._scout_points, dtype=float)
-        scores = np.asarray(self._scout_scores, dtype=float)
+        # The proposal wants coverage, not smoothness. The smooth screen keeps
+        # only the handful of kink-free draws for the gradient fit; building the
+        # mixture from those four points left an importance ESS of one particle
+        # on the 4 Dec run because they were isolated, terrible-likelihood
+        # draws. All finite scout draws are used here instead.
+        points_source = self._scout_proposal_points
+        scores_source = self._scout_proposal_scores
+        if points_source is None or scores_source is None:
+            points_source = self._scout_points
+            scores_source = self._scout_scores
+        points = np.asarray(points_source, dtype=float)
+        scores = np.asarray(scores_source, dtype=float)
         finite = np.isfinite(scores)
         points = points[finite]
         scores = scores[finite]
@@ -5496,9 +5514,11 @@ class LaplaceOptimizer(Optimizer):
         if not _is_positive_definite(covariance):
             return None
         self.info(
-            "SMC: the scout supplies %d broad proposal components, spanning "
-            "%.0f nats of posterior and %.1f in u across their centres",
+            "SMC: the scout supplies %d broad proposal components from %d "
+            "finite prior draws, spanning %.0f nats of posterior and %.1f in u "
+            "across their centres",
             centre_array.shape[0],
+            points.shape[0],
             float(height_array.max() - height_array.min()),
             float(
                 np.max(
@@ -6017,6 +6037,8 @@ class LaplaceOptimizer(Optimizer):
         # draws; the proposal only uses them when this run produced them.
         self._scout_points = None
         self._scout_scores = None
+        self._scout_proposal_points = None
+        self._scout_proposal_scores = None
         key, draw_key = jax.random.split(key)
         cube = jax.random.uniform(
             draw_key,
@@ -6082,6 +6104,12 @@ class LaplaceOptimizer(Optimizer):
         finite = finite[finite >= 1]
         self._scout_points = points_np[finite].copy()
         self._scout_scores = scores[finite].copy()
+        # Kept separately for the SMC proposal: the smooth-only screen below
+        # overwrites ``_scout_points`` with the few kink-free draws, which are
+        # the right starts for a gradient fit but the wrong centres for an
+        # importance proposal.
+        self._scout_proposal_points = self._scout_points
+        self._scout_proposal_scores = self._scout_scores
         if finite.size == 0:
             self.warning(
                 "Mode fit: none of the %d scouted prior draws has a finite "
@@ -6112,9 +6140,10 @@ class LaplaceOptimizer(Optimizer):
         # smooth) and the smooth basins only appear further down the score
         # order. Screening only a window of 128 left the run with the same
         # kink starts and produced a bit-identical repeat of the collapse to a
-        # spike, so the window now covers the whole scout (up to the 1024
-        # draws the submitter asks for).
-        candidate_count = min(int(order.size), max(16 * self.n_starts, 1024))
+        # spike, so the window now covers the whole scout. It follows
+        # ``n_scout`` rather than a fixed 1024, so raising the scout also widens
+        # the screen and the SMC proposal instead of only adding forward passes.
+        candidate_count = min(int(order.size), max(16 * self.n_starts, self.n_scout))
         candidates = order[:candidate_count]
 
         def gradient_norm(point: Array) -> Array:

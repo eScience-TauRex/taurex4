@@ -15,6 +15,7 @@ import pytest
 from taurex.differentiability import Atmosphere
 
 from .conftest import add_leemie_deck
+from .conftest import add_flat_deck
 from .conftest import build_model
 from .conftest import build_thin_model
 from .conftest import compile_fit_params
@@ -262,6 +263,69 @@ def test_leemie_boundary_has_a_gradient(data_path, observation):
     # The chi-squared is of order 1e7 here, so the central difference itself is
     # only good to about 1e-5 relative.
     np.testing.assert_allclose(analytic, numeric, rtol=1e-4)
+
+
+@pytest.mark.parametrize("windowed", [False, True])
+def test_flat_mie_matches_numpy_model(data_path, observation, windowed):
+    """The smoothed flat deck reproduces the numpy overlap to a thousandth.
+
+    With both boundaries unset the deck fills the column and the two agree to
+    round-off. A deck between two pressures turns the hard layer mask into a
+    sigmoid edge; the observed depth still matches because the sigmoid is
+    narrow compared with a layer.
+    """
+    model = build_thin_model()
+    if windowed:
+        bottom, top = layer_midpoints(model)
+    else:
+        bottom = top = -1.0
+    add_flat_deck(model, bottom, top, mix_ratio=1e-30)
+
+    atmosphere = Atmosphere(model, observation, fit_params=[])
+    theta = jnp.zeros(0, dtype=jnp.float64)
+    _, depth = atmosphere.native_spectrum(theta)
+
+    _, expected, _, _ = model.model(wngrid=observation.wavenumberGrid)
+
+    if windowed:
+        np.testing.assert_allclose(np.asarray(depth), expected, rtol=1e-4)
+    else:
+        np.testing.assert_allclose(np.asarray(depth), expected, rtol=1e-7)
+
+
+def test_flat_deck_boundary_has_a_smooth_gradient(data_path, observation):
+    """A fitted flat-deck top moves the spectrum with a continuous derivative.
+
+    The numpy overlap is piecewise linear, so its slope jumps at every layer
+    boundary and the mode fit sees a kink exactly where the posterior mass is.
+    The plan smooths the overlap over a fraction of a layer; here the analytic
+    gradient at a point on a layer boundary must still be the derivative of the
+    smoothed chi-squared, which a kink would fail.
+    """
+    model = build_thin_model()
+    bottom, top = layer_midpoints(model)
+    add_flat_deck(model, bottom, top, mix_ratio=1e-30)
+
+    names = ("flat_topP",)
+    fit_params = compile_fit_params(model, observation, names)
+    atmosphere = Atmosphere(model, observation, fit_params=fit_params)
+
+    # ``layer_midpoints`` returns a pressure level, the point the unsmoothed
+    # overlap has a slope jump at.
+    start = np.array([np.log10(top)])
+    point = jnp.asarray(start, dtype=jnp.float64)
+    analytic = np.asarray(jax.grad(atmosphere.chi_squared)(point)).copy()
+
+    step = 1e-4
+    plus = jnp.asarray(start + step, dtype=jnp.float64)
+    minus = jnp.asarray(start - step, dtype=jnp.float64)
+    numeric = float(
+        atmosphere.chi_squared(plus) - atmosphere.chi_squared(minus)
+    ) / (2.0 * step)
+
+    assert np.all(np.isfinite(analytic))
+    assert np.abs(analytic[0]) > 0.0
+    assert analytic[0] == pytest.approx(numeric, rel=1e-4)
 
 
 def test_leemie_forward_pass_compiles(data_path, observation):
