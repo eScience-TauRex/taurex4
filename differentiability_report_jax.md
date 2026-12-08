@@ -116,6 +116,20 @@ the resampled copies instead of jittering them inside the same spike. The
 proposal is symmetric in `u`, so the Metropolis ratio is the target ratio and
 the kernel leaves the posterior invariant.
 
+On the 8 Dec 50k run the random walk at the Gaussian-optimum scale (1.0) was
+still rejected by every particle (mean acceptance 0.00): the posterior is a
+curved ridge, so a step of order one whitened sigma leaves it and the likelihood
+drops. The scale is now 0.1, which accepts, and 40 steps move the copies apart
+without leaving the ridge. The refresh is nevertheless a cosmetic fix. The
+number that matters is how many **distinct** particles the ladder keeps: the
+0.2 target gave 688 distinct rows out of 1024, and the cloud/chemistry sector
+was 2-3x narrower than MultiNest (`log_CO`, `log_CO2`, `log_H2O` standard
+deviations were 0.35-0.55 of the Laplace one). That is finite-particle
+resampling diversity, not the kernel, and the lever is `smc_target_ess`: 0.5
+keeps about twice as many distinct ancestors per stage and costs about 1.5x the
+stages. With six leapfrogs it is still ~26 minutes, so it is the first thing to
+try before more particles or a different kernel.
+
 The samplers report the sample covariance; `smc` reports the weighted one. All
 three go through the usual `get_solution`, `get_samples` and `get_weights`, so
 output and post-processing are unchanged. `smc` additionally fills

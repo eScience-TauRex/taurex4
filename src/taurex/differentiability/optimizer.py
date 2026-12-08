@@ -4214,6 +4214,7 @@ class LaplaceOptimizer(Optimizer):
             )
 
         refresh_steps_done = 0
+        refresh_accept = float("nan")
         if beta >= 1.0 and not polish and self.smc_refresh_steps:
             positions_np = np.asarray(state.particles)
             weights_np = np.asarray(state.weights, dtype=float)
@@ -4284,6 +4285,7 @@ class LaplaceOptimizer(Optimizer):
             "hmc_steps": self.smc_hmc_steps,
             "polish": polish,
             "refresh_steps": refresh_steps_done,
+            "refresh_acceptance": refresh_accept,
             "ranks": size,
             "particles": particles_count,
         }
@@ -4724,6 +4726,7 @@ class LaplaceOptimizer(Optimizer):
             )
 
         refresh_steps_done = 0
+        refresh_accept = float("nan")
         if beta >= 1.0 and not polish and self.smc_refresh_steps:
             # The ladder returns particles that were resampled down to about
             # ``smc_target_ess`` distinct points, each copied several times, and
@@ -4781,6 +4784,7 @@ class LaplaceOptimizer(Optimizer):
             "hmc_steps": self.smc_hmc_steps,
             "polish": polish,
             "refresh_steps": refresh_steps_done,
+            "refresh_acceptance": refresh_accept,
             "ranks": size,
             "particles": particles_count,
         }
