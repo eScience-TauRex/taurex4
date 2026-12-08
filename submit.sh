@@ -125,6 +125,27 @@
 #                           gave acceptance 0.92 at stage 2 and a healthy
 #                           ladder; keep smc_hmc_steps at 16 so the trajectory
 #                           is still long enough
+#   JAX_SMC_POP_WEIGHT=1.0  smc: how far the HMC metric follows the particle
+#                           population instead of the single-mode Hessian, as
+#                           the precision weight min(1, w*beta). The default
+#                           0.5 is the old Hessian-dominated metric; 1.0 hands
+#                           the metric to the population by beta=1. A flat,
+#                           curved degeneracy (the cloud/chemistry valley) is
+#                           invisible to a one-point Hessian, which is why the
+#                           particles could not spread along it; the population
+#                           covariance sees it. 0 restores the pure Hessian
+#   JAX_SMC_REFRESH_STEPS=2 smc: extra HMC transitions at beta=1 after the
+#                           ladder. The ladder returns resampling duplicates
+#                           moved at the last finite beta, which is what makes
+#                           the posterior look like a few spikes; the refresh
+#                           resamples once and moves the copies at the target
+#                           with a population metric. Each step is one stage's
+#                           gradients (~4 min here), so 2 is ~8 min for a
+#                           visibly smoother posterior. 0 disables it
+#   JAX_SMC_REFRESH_STEP=0.15  smc: first step of the refresh, in whitened
+#                           units. The ladder step was tuned to the Laplace
+#                           metric and is too small once the metric changes,
+#                           so the refresh starts here and adapts
 #   JAX_SMC_MAX_STEPS=20    smc stage cap; a ladder that hits it is reported
 #   JAX_SMC_BATCH_SIZE=16   smc particles per vmapped batch; the measured memory
 #                           (11.7 GB/rank at 8) leaves room for twice the batch
@@ -214,6 +235,9 @@ JAX_SMC_HMC_STEPS=${JAX_SMC_HMC_STEPS:-16}
 JAX_SMC_MCMC_STEPS=${JAX_SMC_MCMC_STEPS:-1}
 JAX_SMC_STEP_SIZE=${JAX_SMC_STEP_SIZE:-0.02}
 JAX_SMC_MAX_STEPS=${JAX_SMC_MAX_STEPS:-20}
+JAX_SMC_POP_WEIGHT=${JAX_SMC_POP_WEIGHT:-1.0}
+JAX_SMC_REFRESH_STEPS=${JAX_SMC_REFRESH_STEPS:-2}
+JAX_SMC_REFRESH_STEP=${JAX_SMC_REFRESH_STEP:-0.15}
 JAX_N_STARTS=${JAX_N_STARTS:-}
 JAX_START_SCALE=${JAX_START_SCALE:-1.0}
 JAX_SMC_MODES=${JAX_SMC_MODES:-8}
@@ -329,6 +353,9 @@ smc_polish_ess = 0.15
 smc_max_delta = 0.5
 smc_max_steps = ${JAX_SMC_MAX_STEPS}
 smc_step_size = ${JAX_SMC_STEP_SIZE}
+smc_population_weight = ${JAX_SMC_POP_WEIGHT}
+smc_refresh_steps = ${JAX_SMC_REFRESH_STEPS}
+smc_refresh_step = ${JAX_SMC_REFRESH_STEP}
 smc_batch_size = ${JAX_SMC_BATCH_SIZE}" ;;
     esac
     JAX_BLOCK="${JAX_BLOCK}
@@ -518,7 +545,7 @@ echo "solver   : $SOLVER"
 if [ "$SOLVER" = jax ]; then
     echo "sampler  : $JAX_SAMPLER"
     case "$JAX_SAMPLER" in
-        smc) echo "smc      : ${JAX_NUM_PARTICLES} particles, ${JAX_SMC_HMC_STEPS} leapfrogs, batch ${JAX_SMC_BATCH_SIZE}, ${JAX_N_STARTS}-start mixture of up to ${JAX_SMC_MODES} modes" ;;
+        smc) echo "smc      : ${JAX_NUM_PARTICLES} particles, ${JAX_SMC_HMC_STEPS} leapfrogs, batch ${JAX_SMC_BATCH_SIZE}, ${JAX_N_STARTS}-start mixture of up to ${JAX_SMC_MODES} modes, ${JAX_SMC_REFRESH_STEPS} refresh step(s) at beta=1" ;;
         laplace) echo "draws    : ${JAX_NUM_SAMPLES} from the Laplace Gaussian" ;;
         nuts) echo "nuts     : ${JAX_NUM_SAMPLES} draws over ${JAX_NUM_CHAINS} chains, ${JAX_NUM_WARMUP} warm-up, ${JAX_NUTS_CHUNK}/chunk, early stop $([ "$JAX_NUTS_EARLY_STOP" = 1 ] && echo on || echo off)" ;;
     esac

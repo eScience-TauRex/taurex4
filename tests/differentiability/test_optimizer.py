@@ -865,6 +865,9 @@ def test_smc_sampler_is_read_from_the_input_file():
             "sampler": "smc",
             "num_samples": 32,
             "num_particles": 24,
+            "smc_population_weight": 1.0,
+            "smc_refresh_steps": 2,
+            "smc_refresh_step": 0.2,
         }
     )
 
@@ -873,6 +876,9 @@ def test_smc_sampler_is_read_from_the_input_file():
     # The particle count has its own default and does not follow num_samples,
     # which is what the chain samplers use for draws.
     assert optimizer.num_particles == 24
+    assert optimizer.smc_population_weight == pytest.approx(1.0)
+    assert optimizer.smc_refresh_steps == 2
+    assert optimizer.smc_refresh_step == pytest.approx(0.2)
     assert LaplaceOptimizer(num_samples=32).num_particles == 128
 
 
@@ -918,6 +924,50 @@ def test_smc_recovers_a_one_parameter_posterior(taurex_model, observation):
     assert optimizer.log_evidence is not None
     assert np.isfinite(optimizer.log_evidence)
     assert optimizer.log_evidence_error >= 0.0
+
+
+def test_smc_refreshes_the_resampled_particles_at_beta_one(
+    taurex_model, observation
+):
+    """The post-ladder refresh returns equally weighted, moved particles."""
+    optimizer = LaplaceOptimizer(
+        num_samples=200,
+        max_iterations=100,
+        sampler="smc",
+        num_mcmc_steps=2,
+        smc_start="prior",
+        smc_max_delta=0.5,
+        smc_population_weight=1.0,
+        smc_refresh_steps=2,
+        smc_refresh_step=0.2,
+        max_num_doublings=4,
+        seed=13,
+    )
+    optimizer.set_model(taurex_model)
+    optimizer.set_observed(observation)
+    optimizer.enable_fit("planet_radius")
+
+    truth = np.array([1.07])
+    optimizer.update_model(truth)
+    atmosphere = Atmosphere(
+        taurex_model, observation, fit_params=optimizer.fitting_parameters
+    )
+    clean = np.asarray(atmosphere.spectrum(jnp.asarray(truth, dtype=jnp.float64)))
+    generator = np.random.default_rng(7)
+    observation._obs_spectrum[:, 1] = clean + generator.normal(0.0, 1e-4, clean.shape)
+    optimizer.update_model(truth)
+    optimizer.compute_fit()
+
+    samples = optimizer.get_samples(0)
+    weights = optimizer.get_weights(0)
+    assert optimizer.smc_parameters["refresh_steps"] == 2
+    assert weights.shape == (optimizer.num_particles,)
+    # The refresh resamples before moving, so every returned particle has the
+    # same weight and the histogram is not a set of duplicates.
+    assert np.allclose(weights, 1.0 / optimizer.num_particles)
+    assert np.all(np.isfinite(samples))
+    assert float(np.std(samples[:, 0])) > 0.0
+    assert np.isfinite(optimizer.log_evidence)
 
 
 def test_scout_proposal_components_are_a_defensive_mixture():

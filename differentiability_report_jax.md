@@ -85,6 +85,26 @@ picks what happens next, all of it off that one fit:
   interior rather than on a prior bound where the covariance would describe
   the Jacobian and not the posterior.
 
+The HMC metric is where the degeneracy actually bites. The annealed precision
+interpolates the prior and the Laplace posterior, but a one-point Hessian cannot
+describe a broad, curved valley: it can call a direction stiff that the
+posterior leaves almost free, and the step then collapses until the particles no
+longer move along it. The metric therefore blends in the weighted particle
+covariance in precision space at a weight `min(1, smc_population_weight * beta)`. The
+default `0.5` keeps the old Hessian-dominated behaviour; `1` hands the metric to
+the population by `beta = 1`, and `2` from `beta = 0.5`. This is the setting that
+lets the gradient sampler follow a flat degeneracy, which is the defining
+feature of a retrieval posterior.
+
+The ladder returns the particles it last moved at the stage before `beta = 1`,
+with the final importance weights; resampling those weights duplicates them, and
+one transition per stage never separated the copies, so the posterior used to
+look like a handful of spikes. `smc_refresh_steps` (2 in `submit.sh`) resamples
+once and moves the copies at `beta = 1`, where HMC leaves the target invariant,
+using a metric built from the refreshed population itself. Each step costs one
+stage's gradients, so the two steps are ~8 minutes on the 50k fit and remove the
+duplicate-particle shape directly.
+
 The samplers report the sample covariance; `smc` reports the weighted one. All
 three go through the usual `get_solution`, `get_samples` and `get_weights`, so
 output and post-processing are unchanged. `smc` additionally fills
@@ -136,9 +156,11 @@ prior-scale component above: a single Gaussian around one mode puts almost no
 mass in a second basin, collapses the weights onto one particle, and is exactly
 the case that used to spend hours on a ladder. If no scale clears the polish
 threshold the run says the posterior is outside the Gaussian basin instead of
-spending hours on a ladder that cannot reach it. For NUTS the same idea is the
-pilot: a short NUTS run from the mode replaces the local Hessian with a sample
-covariance before the sampling chain starts, which captures the global
+spending hours on a ladder that cannot reach it. During the ladder the
+population metric above takes over; after it, the `beta = 1` refresh moves the
+resampled particles with that same population geometry. For NUTS the same idea
+is the pilot: a short NUTS run from the mode replaces the local Hessian with a
+sample covariance before the sampling chain starts, which captures the global
 correlations the local metric misses.
 
 The flat cloud window is the continuous overlap of each layer with the deck,
@@ -274,7 +296,13 @@ inverse Hessian their width is right for a correlated, well conditioned fit.
 and with the Laplace whitening it costs a handful of gradients per draw. A chain
 that starts at one mode cannot cross to another one, so it is the wrong tool
 when the posterior is split between a cloudy and a clear solution: it will
-report one branch as if it were the whole posterior. The cluster default is one
+report one branch as if it were the whole posterior. On this 11-parameter fit
+the measured cost is decisive: 250 warm-up + 128 draws at the 64-leapfrog cap,
+an inverse-mass condition near 900 and R-hat 2.8 after 88 minutes. The cap means
+the metric is wrong, not that the chain is short, and the only free lever left
+is a better metric that SMC already obtains from its population. NUTS stays as
+the exact single-basin check, not as the production sampler for this posterior.
+The cluster default is one
 chain per MPI rank; when a rank holds several, NumPyro vectorises them and the
 window adaptation adapts **every chain at once**. Each chain starts from its own
 jittered point in the whitened space, with one chain kept at the mode as a safe
