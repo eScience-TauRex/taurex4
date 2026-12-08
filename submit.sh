@@ -134,18 +134,20 @@
 #                           invisible to a one-point Hessian, which is why the
 #                           particles could not spread along it; the population
 #                           covariance sees it. 0 restores the pure Hessian
-#   JAX_SMC_REFRESH_STEPS=2 smc: extra HMC transitions at beta=1 after the
-#                           ladder. The ladder returns resampling duplicates
-#                           moved at the last finite beta, which is what makes
-#                           the posterior look like a few spikes; the refresh
-#                           resamples once and moves the copies at the target
-#                           with a population metric. Each step is one stage's
-#                           gradients (~4 min here), so 2 is ~8 min for a
-#                           visibly smoother posterior. 0 disables it
-#   JAX_SMC_REFRESH_STEP=0.15  smc: first step of the refresh, in whitened
-#                           units. The ladder step was tuned to the Laplace
-#                           metric and is too small once the metric changes,
-#                           so the refresh starts here and adapts
+#   JAX_SMC_REFRESH_STEPS=20  smc: random-walk Metropolis steps at beta=1 after
+#                           the ladder. The ladder returns particles resampled
+#                           down to about smc_target_ess distinct points, each
+#                           copied several times; the posterior then looks like
+#                           a few spikes even though the weights are healthy.
+#                           The refresh resamples once and moves the copies with
+#                           a symmetric random walk (half Laplace, half particle
+#                           covariance). One step is one likelihood per
+#                           particle, not 17 gradients, so 20 steps cost about
+#                           one HMC stage (~5 min). 0 disables it
+#   JAX_SMC_REFRESH_STEP=1.0  smc: multiplier on the random-walk proposal scale,
+#                           which is 2.38/sqrt(d) times the proposal sigma; 1 is
+#                           the Gaussian random-walk optimum, smaller values
+#                           raise the acceptance and shorten the step
 #   JAX_SMC_MAX_STEPS=20    smc stage cap; a ladder that hits it is reported
 #   JAX_SMC_BATCH_SIZE=16   smc particles per vmapped batch; the measured memory
 #                           (11.7 GB/rank at 8) leaves room for twice the batch
@@ -236,8 +238,8 @@ JAX_SMC_MCMC_STEPS=${JAX_SMC_MCMC_STEPS:-1}
 JAX_SMC_STEP_SIZE=${JAX_SMC_STEP_SIZE:-0.02}
 JAX_SMC_MAX_STEPS=${JAX_SMC_MAX_STEPS:-20}
 JAX_SMC_POP_WEIGHT=${JAX_SMC_POP_WEIGHT:-1.0}
-JAX_SMC_REFRESH_STEPS=${JAX_SMC_REFRESH_STEPS:-2}
-JAX_SMC_REFRESH_STEP=${JAX_SMC_REFRESH_STEP:-0.15}
+JAX_SMC_REFRESH_STEPS=${JAX_SMC_REFRESH_STEPS:-20}
+JAX_SMC_REFRESH_STEP=${JAX_SMC_REFRESH_STEP:-1.0}
 JAX_N_STARTS=${JAX_N_STARTS:-}
 JAX_START_SCALE=${JAX_START_SCALE:-1.0}
 JAX_SMC_MODES=${JAX_SMC_MODES:-8}

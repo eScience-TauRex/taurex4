@@ -98,12 +98,23 @@ feature of a retrieval posterior.
 
 The ladder returns the particles it last moved at the stage before `beta = 1`,
 with the final importance weights; resampling those weights duplicates them, and
-one transition per stage never separated the copies, so the posterior used to
-look like a handful of spikes. `smc_refresh_steps` (2 in `submit.sh`) resamples
-once and moves the copies at `beta = 1`, where HMC leaves the target invariant,
-using a metric built from the refreshed population itself. Each step costs one
-stage's gradients, so the two steps are ~8 minutes on the 50k fit and remove the
-duplicate-particle shape directly.
+the HMC refresh could not fix it. The measured ladder step at `beta = 1` is
+about `0.006` (acceptance 0.58), so a 16-leapfrog trajectory moves only
+`0.1` posterior sigma: the kink-dominated Hessian forces the step small, and
+two HMC transitions at a larger step accept nothing at all (the 8 Dec run
+logged acceptance 0.00).
+
+`smc_refresh_steps` (20 in `submit.sh`) therefore uses a different kernel: a
+symmetric random walk at `beta = 1`, with a proposal that is half the Laplace
+covariance and half the particle covariance. A random-walk step costs one
+likelihood per particle, not the `smc_hmc_steps + 1` gradients of an HMC
+transition, so twenty steps are about one HMC stage (~5 minutes on the 50k
+fit). The Laplace half carries the prior-scale width of the flat directions the
+data leave free; the particle half carries the spread the particles actually
+have. The walk therefore moves along the cloud/chemistry valley and separates
+the resampled copies instead of jittering them inside the same spike. The
+proposal is symmetric in `u`, so the Metropolis ratio is the target ratio and
+the kernel leaves the posterior invariant.
 
 The samplers report the sample covariance; `smc` reports the weighted one. All
 three go through the usual `get_solution`, `get_samples` and `get_weights`, so
@@ -157,9 +168,9 @@ mass in a second basin, collapses the weights onto one particle, and is exactly
 the case that used to spend hours on a ladder. If no scale clears the polish
 threshold the run says the posterior is outside the Gaussian basin instead of
 spending hours on a ladder that cannot reach it. During the ladder the
-population metric above takes over; after it, the `beta = 1` refresh moves the
-resampled particles with that same population geometry. For NUTS the same idea
-is the pilot: a short NUTS run from the mode replaces the local Hessian with a
+population metric above takes over; after it, the `beta = 1` random-walk refresh
+decorrelates the resampled copies with the same half-Laplace, half-population
+geometry. For NUTS the same idea is the pilot: a short NUTS run from the mode replaces the local Hessian with a
 sample covariance before the sampling chain starts, which captures the global
 correlations the local metric misses.
 

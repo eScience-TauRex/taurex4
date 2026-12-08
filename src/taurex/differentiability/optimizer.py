@@ -59,7 +59,7 @@ from .model import Atmosphere
 
 Array = jax.Array
 
-_OPTIMIZER_REVISION = "2026-12 flat-valley population metric + beta=1 refresh"
+_OPTIMIZER_REVISION = "2026-12 population metric + random-walk refresh"
 """Marker printed at the start of a fit, so a stale cluster install is visible."""
 
 _NON_FINITE_OBJECTIVE = 1e10
@@ -1241,7 +1241,7 @@ class LaplaceOptimizer(Optimizer):
         smc_batch_size: t.Optional[int] = None,
         smc_population_weight: t.Optional[float] = 0.5,
         smc_refresh_steps: t.Optional[int] = 0,
-        smc_refresh_step: t.Optional[float] = 0.15,
+        smc_refresh_step: t.Optional[float] = 1.0,
         pilot_warmup: t.Optional[int] = 75,
         pilot_samples: t.Optional[int] = 0,
         pilot_blend: t.Optional[float] = None,
@@ -1606,23 +1606,23 @@ class LaplaceOptimizer(Optimizer):
             ``1`` is the setting for a posterior that piles up on the mode.
 
         smc_refresh_steps:
-            Extra HMC transitions at ``beta = 1`` after the ladder finishes
-            (default ``0``). The ladder returns particles that were moved at the
-            last finite-beta stage with the final importance weights; resampling
-            those weights duplicates them, and one transition per stage does
-            not separate the copies, which makes a posterior of equal-weight
-            runs look like a few spikes. The refresh resamples once and moves
-            the copies at the target, where HMC leaves it invariant, using a
-            metric built from the refreshed population itself. Each step costs
-            one stage's gradients, so two steps are a cheap and direct fix for
-            the duplicate-particle shape.
+            Random-walk Metropolis steps at ``beta = 1`` after the ladder
+            finishes (default ``0``). The ladder returns particles that were
+            resampled down to roughly ``smc_target_ess`` distinct points, each
+            copied several times; the posterior looks like a handful of spikes
+            even though its weights are healthy. The refresh resamples once and
+            moves the copies at the target with a symmetric random walk whose
+            proposal is half the Laplace covariance and half the particle
+            covariance. One step costs one likelihood per particle (an HMC
+            transition costs ``smc_hmc_steps + 1`` gradients), so twenty steps
+            are about one HMC stage.
 
         smc_refresh_step:
-            Initial HMC step size of that refresh, in the whitened units of
-            the population metric (default ``0.15``). The ladder step was
-            adapted to the Laplace metric and is not a useful starting point
-            once the metric changes, so the refresh starts from this value and
-            adapts it across the refresh steps.
+            Multiplier on the random-walk proposal scale (default ``1``). The
+            proposal is ``2.38 / sqrt(d)`` times the square root of the half
+            Laplace, half particle covariance; a value of one is the Gaussian
+            random-walk optimum, smaller values raise the acceptance and shorten
+            the step.
 
         pilot_warmup:
             Warm-up steps of the short NUTS pilot that corrects the Laplace
@@ -4060,33 +4060,6 @@ class LaplaceOptimizer(Optimizer):
 
         one_stage = jax.jit(one_stage, device=self.device)
 
-        def refresh_stage(
-            stage_key: Array,
-            state: t.Any,
-            step_size: Array,
-            metric: Array,
-        ) -> t.Tuple[t.Any, t.Any]:
-            """One zero-increment stage: resample, then move at ``beta = 1``.
-
-            The ESS solver cannot be asked for a zero-width interval, so the
-            post-ladder refresh calls the kernel directly with the target
-            tempering parameter. A zero increment reweights by one, resamples
-            the final weights and applies the HMC move, which leaves the
-            posterior invariant and separates the resampled duplicates.
-            """
-            return smc_kernel(
-                stage_key,
-                state,
-                self.num_mcmc_steps,
-                jnp.asarray(1.0, dtype=dtype),
-                {
-                    "step_size": jnp.asarray([step_size], dtype=dtype),
-                    "metric": jnp.asarray(metric, dtype=dtype)[None],
-                },
-            )
-
-        refresh_stage = jax.jit(refresh_stage, device=self.device)
-
         weights = np.exp(log_weights - scipy_special.logsumexp(log_weights))
         state = smc_tempered.TemperedSMCState(
             jnp.asarray(positions, dtype=dtype),
@@ -4242,41 +4215,47 @@ class LaplaceOptimizer(Optimizer):
 
         refresh_steps_done = 0
         if beta >= 1.0 and not polish and self.smc_refresh_steps:
-            refresh_metric = self._particle_metric(
-                np.asarray(state.particles),
-                np.asarray(state.weights),
-                _annealed_metric(1.0, covariance_np),
+            positions_np = np.asarray(state.particles)
+            weights_np = np.asarray(state.weights, dtype=float)
+            weights_np = weights_np / weights_np.sum()
+            resample_rng = np.random.default_rng(
+                0 if self.seed is None else int(self.seed) + 7907
             )
-            refresh_step = max(float(np.exp(log_step)), self.smc_refresh_step)
-            refresh_accept = float("nan")
-            for offset in range(self.smc_refresh_steps):
-                key, stage_key = jax.random.split(key)
-                state, info = refresh_stage(
-                    stage_key, state, refresh_step, refresh_metric
-                )
-                state, info = jax.block_until_ready((state, info))
-                refresh_accept = float(jnp.mean(info.update_info.acceptance_rate))
-                self.info(
-                    "SMC: refresh %d/%d at beta=1, acceptance %.2f, "
-                    "step size %.3g",
-                    offset + 1,
-                    self.smc_refresh_steps,
-                    refresh_accept,
-                    refresh_step,
-                )
-                refresh_step = float(
-                    np.exp(_smc_step_update(refresh_step, refresh_accept))
-                )
-                refresh_metric = self._particle_metric(
-                    np.asarray(state.particles),
-                    np.asarray(state.weights),
-                    refresh_metric,
-                )
+            points = (
+                resample_rng.random() + np.arange(particles_count)
+            ) / particles_count
+            cumulative = np.cumsum(weights_np)
+            cumulative[-1] = 1.0
+            indices = np.minimum(
+                np.searchsorted(cumulative, points), particles_count - 1
+            )
+            positions_np = positions_np[indices]
+            positions_np, refresh_accept = self._refresh_particles(
+                positions=positions_np,
+                covariance=covariance_np,
+                log_prior_fn=log_prior_fn,
+                local_likelihood=lambda values: np.asarray(
+                    jax.block_until_ready(
+                        batched_likelihood(jnp.asarray(values))
+                    )
+                ),
+                local_slice=slice(0, particles_count),
+                gather=lambda refreshed: refreshed,
+            )
             refresh_steps_done = self.smc_refresh_steps
+            state = smc_tempered.TemperedSMCState(
+                jnp.asarray(positions_np, dtype=dtype),
+                jnp.full(
+                    particles_count, 1.0 / particles_count, dtype=dtype
+                ),
+                jnp.asarray(1.0, dtype=dtype),
+            )
             self.info(
-                "SMC: returned %d equally weighted particles refreshed at "
-                "beta=1; the ladder ESS was %.0f/%d",
+                "SMC: refreshed %d particles with %d random-walk steps at "
+                "beta=1 (mean acceptance %.2f); the ladder ESS was %.0f/%d",
                 particles_count,
+                self.smc_refresh_steps,
+                refresh_accept,
                 ess_value,
                 particles_count,
             )
@@ -4746,59 +4725,36 @@ class LaplaceOptimizer(Optimizer):
 
         refresh_steps_done = 0
         if beta >= 1.0 and not polish and self.smc_refresh_steps:
-            # The ladder returns the particles it last moved at the finite-beta
-            # stage before one, carrying the final importance weights. Resampling
-            # those weights duplicates particles, and one transition per stage
-            # never separated the copies, so the posterior keeps the shape of a
-            # handful of spikes. Resample once here and move the copies at
-            # beta = 1, where HMC leaves the target invariant, with a metric
-            # built from the population itself: its covariance is the estimate
-            # that follows a broad, curved valley the single-mode Hessian
-            # cannot see.
+            # The ladder returns particles that were resampled down to about
+            # ``smc_target_ess`` distinct points, each copied several times, and
+            # one HMC transition per stage does not separate the copies (the
+            # whitened step is a few thousandths of a posterior sigma). Resample
+            # the final weights once and de-duplicate the copies with a cheap
+            # random walk at beta = 1; see ``_refresh_particles``.
             indices = resample_indices(weights, 7907)
             positions = positions[indices]
-            annealed = _annealed_metric(1.0, covariance_np)
-            refresh_metric = self._particle_metric(positions, None, annealed)
-            refresh_step = max(float(np.exp(log_step)), self.smc_refresh_step)
-            refresh_accept = float("nan")
-            for offset in range(self.smc_refresh_steps):
-                key, stage_key = jax.random.split(key)
-                stage_key = jax.random.fold_in(stage_key, rank)
-                local_new, local_acceptance = local_transition(
-                    stage_key,
-                    jnp.asarray(positions[local_slice]),
-                    jnp.asarray(1.0, dtype=dtype),
-                    jnp.asarray(refresh_step),
-                    jnp.asarray(refresh_metric, dtype=dtype),
-                )
-                positions = gather(np.asarray(local_new))
-                refresh_accept = float(
-                    comm.allreduce(
-                        float(jnp.mean(local_acceptance)) * chunk, op=MPI.SUM
+            positions, refresh_accept = self._refresh_particles(
+                positions=positions,
+                covariance=covariance_np,
+                log_prior_fn=log_prior_fn,
+                local_likelihood=lambda values: np.asarray(
+                    jax.block_until_ready(
+                        batched_likelihood(jnp.asarray(values))
                     )
-                ) / particles_count
-                if rank == 0:
-                    self.info(
-                        "SMC: refresh %d/%d at beta=1, acceptance %.2f, "
-                        "step size %.3g",
-                        offset + 1,
-                        self.smc_refresh_steps,
-                        refresh_accept,
-                        refresh_step,
-                    )
-                refresh_step = float(
-                    np.exp(_smc_step_update(refresh_step, refresh_accept))
-                )
-                refresh_metric = self._particle_metric(
-                    positions, None, refresh_metric
-                )
+                ),
+                local_slice=local_slice,
+                gather=gather,
+                seed_offset=rank,
+            )
             refresh_steps_done = self.smc_refresh_steps
             weights = np.full(particles_count, 1.0 / particles_count)
             if rank == 0:
                 self.info(
-                    "SMC: returned %d equally weighted particles refreshed at "
-                    "beta=1; the ladder ESS was %.0f/%d",
+                    "SMC: refreshed %d particles with %d random-walk steps at "
+                    "beta=1 (mean acceptance %.2f); the ladder ESS was %.0f/%d",
                     particles_count,
+                    self.smc_refresh_steps,
+                    refresh_accept,
                     ess_value,
                     particles_count,
                 )
@@ -5780,6 +5736,109 @@ class LaplaceOptimizer(Optimizer):
         if previous_trace > 0.0 and float(np.trace(covariance)) < 1e-4 * previous_trace:
             return previous
         return covariance
+
+    def _refresh_particles(
+        self,
+        positions: npt.NDArray[np.float64],
+        covariance: npt.NDArray[np.float64],
+        log_prior_fn: t.Callable[[Array], Array],
+        local_likelihood: t.Callable[
+            [npt.NDArray[np.float64]], npt.NDArray[np.float64]
+        ],
+        local_slice: slice,
+        gather: t.Callable[
+            [npt.NDArray[np.float64]], npt.NDArray[np.float64]
+        ],
+        seed_offset: int = 0,
+    ) -> t.Tuple[npt.NDArray[np.float64], float]:
+        """De-duplicate the resampled particles with random-walk Metropolis.
+
+        The ladder returns particles that were resampled down to roughly
+        ``smc_target_ess`` distinct points, each copied several times, and one
+        HMC transition per stage does not separate the copies: the whitened
+        step is a few thousandths of a posterior standard deviation because the
+        kink-dominated Hessian forces it small. The posterior then looks like a
+        handful of spikes even though its weights are healthy.
+
+        A random walk is the cheap kernel that can fix that. Each proposal
+        costs one likelihood, not the ``smc_hmc_steps + 1`` gradients of an HMC
+        transition, so twenty steps cost about one HMC stage. The proposal
+        covariance is half the Laplace covariance and half the particle
+        covariance: the first carries the prior-scale width of the flat
+        directions the data leave free, the second the spread the particles
+        actually have, so the walk moves along the valley rather than across
+        it. The proposal is symmetric in ``u``, so the Metropolis ratio is the
+        target ratio and the kernel leaves the posterior invariant.
+
+        Parameters
+        ----------
+        positions:
+            Global particles in unconstrained space, after resampling
+
+        covariance:
+            Laplace covariance in ``u``, used as the stiff part of the proposal
+
+        log_prior_fn:
+            Log prior density in ``u``, Jacobian included
+
+        local_likelihood:
+            Log likelihood of this rank's particle slice
+
+        local_slice:
+            This rank's contiguous slice of the global particle axis
+
+        gather:
+            Rebuild the global particle array from the local slices
+
+        seed_offset:
+            Distinguishes the random streams of different MPI ranks
+
+        Returns
+        -------
+        positions, acceptance:
+            Refreshed global particles and the mean acceptance rate
+        """
+        dimension = positions.shape[1]
+        population = self._particle_metric(positions, None, covariance)
+        proposal = 0.5 * (np.asarray(covariance, dtype=float) + population)
+        proposal = 0.5 * (proposal + proposal.T)
+        # 2.38/sqrt(d) is the Gaussian random-walk optimum; the user scale
+        # multiplies it so a run can trade acceptance for step length.
+        scale = self.smc_refresh_step * 2.38 / np.sqrt(dimension)
+        ridge = max(float(np.trace(proposal)) / dimension, 1.0) * 1e-10
+        try:
+            factor = np.linalg.cholesky(proposal + ridge * np.eye(dimension))
+        except np.linalg.LinAlgError:
+            factor = np.linalg.cholesky(np.asarray(covariance, dtype=float))
+        factor = factor * scale
+
+        local = np.array(positions[local_slice], dtype=float, copy=True)
+
+        def target_of(values: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+            """Log posterior density of a local batch at beta = 1."""
+            prior = np.asarray(
+                jax.block_until_ready(
+                    jax.vmap(log_prior_fn)(jnp.asarray(values))
+                )
+            )
+            return prior + np.asarray(local_likelihood(values), dtype=float)
+
+        target = target_of(local)
+        base = 0 if self.seed is None else int(self.seed)
+        accepted = 0.0
+        for step in range(self.smc_refresh_steps):
+            rng = np.random.default_rng(
+                base + seed_offset + 1009 * (step + 1)
+            )
+            proposal_pos = local + rng.standard_normal(local.shape) @ factor.T
+            target_p = target_of(proposal_pos)
+            log_alpha = target_p - target
+            log_alpha = np.where(np.isfinite(log_alpha), log_alpha, -np.inf)
+            accept = np.log(rng.random(local.shape[0])) < log_alpha
+            local = np.where(accept[:, None], proposal_pos, local)
+            target = np.where(accept, target_p, target)
+            accepted += float(np.mean(accept))
+        return gather(local), accepted / max(self.smc_refresh_steps, 1)
 
     @staticmethod
     def _is_usable_covariance(covariance: t.Any) -> bool:
