@@ -21,3 +21,4 @@ test_run/
 some_results/
 CLUSTER/
 THE_REAL_EXPERIMENT/
+.pytest_cache/
