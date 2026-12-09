@@ -6,122 +6,147 @@
 Installation
 ============
 
-TauREx3 only works with Python 3.5+. If you need to use Python 2.7 consider using TauREx2_.
+TauREx 4 requires Python 3.10 or newer. A virtual environment is recommended
+for every installation, whether you install a release or work from the source
+tree.
 
-Installing from PyPi
+Installing from PyPI
 ~~~~~~~~~~~~~~~~~~~~
 
-Simply do::
+Install the released package with pip::
 
     pip install taurex
 
-To test for correct setup you can do::
+The differentiable backend is an optional extra. It installs JAX and
+``blackjax``; the required ``numpyro`` and ``optax`` packages are already
+installed with TauREx::
+
+    pip install "taurex[differentiable]"
+
+To check the installation::
 
     python -c "import taurex; print(taurex.__version__)"
+
+The ``taurex`` command should now be available::
+
+    taurex --help
 
 Once installation is complete, the fastest way to try TauREx is through the
 :ref:`practical_examples`.
 
+Installing from the git source (platform-independent)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Additionally, to restore the equilbrium chemistry and BHMie from TauREx 3.0 you can
-run::
+You can install the latest development version directly from the repository::
 
-    pip install acepython taurex_bhmie
+    pip install git+https://github.com/taurex-space/taurex4.git
 
+You can also clone TauREx 4 and install it from the checkout::
 
-
-
-Installing from git source directly (platform-independent)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-You can directly get the most cutting-edge release from the repo::
-
-    pip install git+https://github.com/ucl-exoplanets/taurex3.git
-
-You can also clone TauREx3 from our main git repository::
-
-    git clone https://github.com/ucl-exoplanets/taurex3.git
-
-Move into the TauREx3 folder::
-
-    cd taurex3
-
-Then, just do::
-
+    git clone https://github.com/taurex-space/taurex4.git
+    cd taurex4
     pip install .
 
-For development work, you can use either Poetry or direct ``pip`` installs::
+For development work, use either Poetry or a direct editable ``pip`` install.
+With Poetry::
 
-    poetry install
+    poetry install --with dev
+    poetry run pip install -e ".[differentiable]"
 
-or::
+With pip::
 
-    python -m pip install -e .[test]
-    python -m pip install -e .[lint]
+    python -m venv .venv
+    . .venv/bin/activate
+    python -m pip install -e ".[test]"
+    python -m pip install -e ".[lint]"
+    python -m pip install -e ".[differentiable]"
 
-To test for correct setup you can do::
+The last command is only needed for the gradient-based optimizer.
+
+To verify the install::
 
     python -c "import taurex; print(taurex.__version__)"
 
-If no errors appeared then it was successfuly installed.
-Additionally the ``taurex`` program should now be available
-in the command line::
+If no errors appeared, the installation succeeded. The ``taurex`` program is
+available in the command line::
 
     taurex
 
 After that, head to :ref:`practical_examples` for a guided first run or the
-notebook walkthroughs.
+notebook walkthroughs. See :ref:`differentiable` for a gradient-based
+retrieval.
 
 For contributor checks, use::
 
     pytest
     pre-commit run --all-files --hook-stage=manual
 
-To build documentation do::
+To build the documentation::
 
-    python setup.py build_sphinx
+    sphinx-build -b html docs docs/_build/html
 
-The output can be found in the ``doc/build`` directory
+The output is written to ``docs/_build/html``.
+
+Optional extras
+~~~~~~~~~~~~~~~
+
+TauREx uses optional extras for features that are not needed by every run:
+
+- ``differentiable`` installs JAX and ``blackjax`` for the ``laplace``,
+  ``nuts``, and ``smc`` samplers.
+- ``multinest`` installs ``pymultinest`` for the MultiNest sampler.
+- ``biblio`` installs ``pybtex`` for bibliography output.
+- ``test`` and ``lint`` install the development tools.
 
 Dependencies
-------------
+~~~~~~~~~~~~
 
-As TauREx3 is pure python ,there are no prerequisites.
-Additionally these packages are also download and installed during setup:
+TauREx is a Python package. The required dependencies are installed
+automatically:
 
 - numpy_
+- scipy_
+- astropy_
 - numba_
-- numexpr_
 - configobj_ for parsing input files
-- nestle_ for basic retrieval
+- nestle_ for the basic nested sampler
 - h5py_ for output
+- tabulate_ and click_ for the command-line interface
+- numpyro_ and optax_ for the differentiable optimizer
 
-TauREx3 also includes 'extras' that can be enabled by
-installing additional dependancies:
+The differentiable extra adds:
 
-- Lightcurve modelling requires pylightcurve_
+- jax_ for the traced, JIT-compiled forward model
+- blackjax_ for the ``smc`` sampler
 
-- Plotting using ``taurex-plot`` requires matplotlib_
+Additional features need their own packages:
 
-- Retrieval using Multinest_ requires pymultinest_
+- Plotting with ``taurex-plot`` requires matplotlib_
+- Retrieval with MultiNest requires pymultinest_
+- Retrieval with PolyChord requires pypolychord_
+- The dynamic PolyChord version also requires dypolychord_
+- Light-curve modelling requires pylightcurve_
 
-- Retrieval using PolyChord_ requires pypolychord_
+Opacities and CIA tables are not bundled with TauREx. Download or generate
+them separately and point the ``[Global]`` section of the parameter file at
+the directories; the notebooks in :ref:`practical_examples` walk through the
+setup.
 
-    - The dynamic version requires dypolychord_ as well
-
-
-.. _numpy: http://numpy.org/
-.. _cython: https://cython.org/
+.. _numpy: https://numpy.org/
+.. _scipy: https://scipy.org/
+.. _astropy: https://www.astropy.org/
 .. _configobj: https://pypi.org/project/configobj/
 .. _numba: https://numba.pydata.org/
-.. _numexpr: https://github.com/pydata/numexpr
 .. _nestle: https://github.com/kbarbary/nestle
 .. _h5py: https://www.h5py.org/
+.. _tabulate: https://pypi.org/project/tabulate/
+.. _click: https://click.palletsprojects.com/
+.. _numpyro: https://num.pyro.ai/
+.. _optax: https://optax.readthedocs.io/
+.. _jax: https://jax.readthedocs.io/
+.. _blackjax: https://blackjax-devs.github.io/blackjax/
 .. _pylightcurve: https://pypi.org/project/pylightcurve/
 .. _matplotlib: https://matplotlib.org/
-.. _Multinest: https://github.com/JohannesBuchner/MultiNest
 .. _pymultinest: https://github.com/JohannesBuchner/PyMultiNest
-.. _PolyChord: https://polychord.io/
 .. _pypolychord: https://pypi.org/project/pypolychord/
 .. _dypolychord: https://github.com/ejhigson/dyPolyChord/
-.. _TauREx2: https://github.com/ucl-exoplanets/TauREx_public

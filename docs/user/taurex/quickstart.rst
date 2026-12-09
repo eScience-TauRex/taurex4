@@ -5,7 +5,7 @@ Quickstart
 ==========
 
 
-To get quickly up to speed lets try an example run using TauREx3. We will be using the ``examples/parfiles/quickstart.par``
+To get quickly up to speed lets try an example run using TauREx 4. We will be using the ``examples/parfiles/quickstart.par``
 file as a starting point and ``examples/parfiles/quickstart.dat`` as our observation. Copy these to a new folder somewhere.
 
 If you would rather work through the same ideas interactively, see the
@@ -25,7 +25,7 @@ required for a later part for ``H2-He`` and ``H2-H2``, you can get these from th
 
 Setup
 ------
-In order to begin running forward models we need to tell *TauREx3* where our cross-sections are.
+In order to begin running forward models we need to tell *TauREx 4* where our cross-sections are.
 We can do this by defining an ``xsec_path`` for cross sections and ``cia_path`` for CIA cross-sections under the
 ``[Global]`` header in our ``quickstart.par`` files like so::
 
@@ -276,7 +276,7 @@ We can then see the posteriors:
     Posteriors
 
 
-Thats the basics of playing around with TauREx 3. You can
+Thats the basics of playing around with TauREx 4. You can
 try modifying the quickstart to do other things! Take a look at
 :ref:`inputfile` to see a list of parameters you can change!
 

@@ -86,7 +86,7 @@ class NativeBinner(Binner):
         Parameters
         ----------
         model_output: obj:`tuple`
-            Result from running a TauREx3 forward model
+            Result from running a TauREx 4 forward model
 
         output_size: :class:`~taurex.taurexdefs.OutputSize`
             Size of the output.

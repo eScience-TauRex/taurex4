@@ -17,7 +17,7 @@ Developing or wrapping your own parameters is discussed in the
 :ref:`Developers`.
 
 Lets take a simple example. Imagine you have your own amazing
-temperature profile and you've written a TauREx 3 class for it:
+temperature profile and you've written a TauREx 4 class for it:
 
 .. code-block:: python
 
@@ -74,7 +74,7 @@ by pointing it to the file::
 
 Thats it!! When you change a type (i.e ``profile_type``, ``model_type`` etc.) to ``custom``
 the new keyword ``python_file`` is available which should point to the python file with the class
-you want. We can run TauREx3 with it and see that it has indeed accepted it::
+you want. We can run TauREx 4 with it and see that it has indeed accepted it::
 
     taurex -i input.par -o randtemp_test.h5
     taurex-plot -i randtemp_test.h5 -o myplots/ --plot-tpprofile
@@ -86,7 +86,7 @@ Which gives:
 
    Truly terrible
 
-Now we can do a little more with this as well. When TauREx3 is given
+Now we can do a little more with this as well. When TauREx 4 is given
 a new class it will scan for initialization keywords and *embed them as new input keywords*.
 Looking at the class, the initialization keywords are ``base_temp`` and ``random_scale``
 this means we can put them as parameters in the input file::
@@ -107,7 +107,7 @@ And plotting again we see that the profile has now changed to reflect this:
 
 
 Finally, it is entriely possible to perform retrievals with our new profile,
-since TauREx3 will also *discover new fitting parameters*. Our profile
+since TauREx 4 will also *discover new fitting parameters*. Our profile
 has the fitting parameters ``base_T`` and ``rand_scale`` so we can add them to our
 ``[Fitting]`` section::
 

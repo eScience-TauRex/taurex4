@@ -1,4 +1,4 @@
-"""This module relates to defining fitting parameters in TauREx3."""
+"""This module relates to defining fitting parameters in TauREx 4."""
 
 import typing as t
 from functools import partial

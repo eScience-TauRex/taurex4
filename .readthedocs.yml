@@ -9,4 +9,7 @@ formats: all
 python:
   install:
     - requirements: docs/requirements.txt
-    - path: .
+    - method: pip
+      path: .
+      extra_requirements:
+        - differentiable

@@ -1,13 +1,13 @@
 [tool.poetry]
 name = "taurex"
-version = "3.3.3"
-description = "TauREx3"
+version = "4.0.0"
+description = "TauREx 4: a differentiable exoplanet retrieval framework"
 authors = ["Ahmed Faris Al-Refaie <ahmed.al-refaie.12@ucl.ac.uk>"]
 license = "BSDv3"
 readme = "README.md"
-homepage = "https://github.com/ahmed-f-alrefaie/taurex3"
-repository = "https://github.com/ahmed-f-alrefaie/taurex3"
-documentation = "https://taurex3.readthedocs.io"
+homepage = "https://github.com/taurex-space/taurex4"
+repository = "https://github.com/taurex-space/taurex4"
+documentation = "https://taurex4.readthedocs.io"
 packages = [
     { include = "taurex", from = "src" },
 ]
@@ -28,7 +28,7 @@ classifiers = [
 ]
 
 [tool.poetry.urls]
-Changelog = "https://github.com/ahmed-f-alrefaie/taurex3/releases"
+Changelog = "https://github.com/taurex-space/taurex4/releases"
 
 [tool.poetry.dependencies]
 python = "^3.10"

@@ -6,7 +6,7 @@ Plotting
 
 Along with the *--plot* argument for taurex, there
 is also an extra program specifically for plotting to PDF
-from TauREx 3 HDF5 outputs. It is accessed like this::
+from TauREx 4 HDF5 outputs. It is accessed like this::
 
     taurex-plot
 
@@ -17,7 +17,7 @@ A summary of the arguments is given here:
 +---------------+--------------------+-------------+-----------------------------------+
 | -h            |  --help            |             |  show this help message and exit  |
 +---------------+--------------------+-------------+-----------------------------------+
-| -i            |  --input           |  INPUT_FILE |  TauREx 3 HDF5 output file        |
+| -i            |  --input           |  INPUT_FILE |  TauREx 4 HDF5 output file        |
 +---------------+--------------------+-------------+-----------------------------------+
 | -o            |  --output-dir      | OUTPUT_DIR  |  Directory to store plots         |
 +---------------+--------------------+-------------+-----------------------------------+

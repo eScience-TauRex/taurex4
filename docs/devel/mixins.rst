@@ -17,7 +17,7 @@ To understand this, lets take an viable scenario. Imagine you've come up with
 an amazing idea. What if all temperature profiles must be doubled to
 be physically valid? Incredible! So you begin your Nobel Prize winning
 work and begin defining new temperature profiles for each of the
-available ones in TauREx3. You create ``isothermal_double``,
+available ones in TauREx 4. You create ``isothermal_double``,
 ``npoint_double``, ``guillot_double`` etc and release it to the amazement of
 the public. Someone comes along and develops a super new temperature profile,
 lets call it ``supernewtemp``. Well now looks like you'll now have to go back

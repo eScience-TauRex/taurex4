@@ -14,7 +14,7 @@ from taurex.util.output import store_contributions
 
 
 # We can exploit parameter parser to setup everything
-# Using the same input format as TauREx 3
+# Using the same input format as TauREx 4
 # This even includes custom profiles
 pp = ParameterParser()
 

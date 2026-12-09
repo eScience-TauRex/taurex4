@@ -17,6 +17,7 @@ Taurex API Documentation
    taurex.instrument
    taurex.spectrum
    taurex.model
+   taurex.differentiability
    taurex.optimizer
    taurex.log
    taurex.output

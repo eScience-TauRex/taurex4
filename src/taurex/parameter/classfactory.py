@@ -83,7 +83,7 @@ class ClassFactory(Singleton):
         self.load_extension_paths()
 
     def setup_batteries_included_mixin(self):
-        """Collect all the mixin classes that are built into TauREx 3."""
+        """Collect all the mixin classes that are built into TauREx 4."""
         import taurex.mixin as mixins
 
         self._temp_mixin_klasses = set(self._collect_temperatures_mixin(mixins))
@@ -100,7 +100,7 @@ class ClassFactory(Singleton):
         self._any_mixin_klasses = set(self._collect_classes(mixins, mixins.AnyMixin))
 
     def setup_batteries_included(self) -> None:
-        """Collect all the classes that are built into TauREx 3."""
+        """Collect all the classes that are built into TauREx 4."""
         from taurex import chemistry
         from taurex import contributions
         from taurex import instruments
@@ -384,7 +384,7 @@ class ClassFactory(Singleton):
 
     @property
     def class_dict(self) -> t.Dict[t.Type[t.Any], t.Set[t.Type[t.Any]]]:
-        """Returns a dictionary of all classes that are available in TauREx 3."""
+        """Returns a dictionary of all classes that are available in TauREx 4."""
         from taurex.chemistry import Chemistry
         from taurex.chemistry import Gas
         from taurex.contributions import Contribution
@@ -550,7 +550,7 @@ class ClassFactory(Singleton):
 
     @property
     def all_klasses(self) -> t.Set[t.Union[T, OpacT, MixinT]]:
-        """Returns a set of all classes that are available in TauREx 3."""
+        """Returns a set of all classes that are available in TauREx 4."""
         return (
             self.temperatureKlasses
             | self.chemistryKlasses
@@ -581,7 +581,7 @@ class ClassFactory(Singleton):
 
     @property
     def mixin_klasses(self) -> t.Set[t.Type[Mixin]]:
-        """Returns a set of all mixin classes that are available in TauREx 3."""
+        """Returns a set of all mixin classes that are available in TauREx 4."""
         return (
             self.temperatureMixinKlasses
             | self.chemistryMixinKlasses

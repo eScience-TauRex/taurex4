@@ -4,14 +4,14 @@ Citation
 ========
 
 TauREx will output a bibliography at program finish for components used in a run (including plugins) or store a ``.bib``
-file when run with ``--bibtex filename.bib``. We also list references for components in the base TauREx3 installation.
+file when run with ``--bibtex filename.bib``. We also list references for components in the base TauREx 4 installation.
 
 
 
-Taurex 3
----------
-If you use TauREx 3 in your research and publications,
-please cite here:
+TauREx 4 and TauREx 3
+---------------------
+TauREx 4 builds on the TauREx 3 framework. If you use TauREx 4 (or TauREx 3)
+in your research and publications, please cite:
 
 .. code-block:: bibtex
 
@@ -111,6 +111,19 @@ cite:
 
 
 
+
+
+Differentiable samplers
+-----------------------
+
+The differentiable backend uses JAX and optax for the mode search, NumPyro for
+``nuts``, and blackjax for ``smc``. If you use those samplers, please also cite
+the software they are built on:
+
+- JAX: `Bradbury et al., JAX: composable transformations of Python+NumPy programs <https://github.com/google/jax>`_
+- optax: `DeepMind, optax: composable gradient transformation and optimisation, in JAX <https://github.com/google-deepmind/optax>`_
+- NumPyro: `Phan, Pradhan & Jankowiak, Composable Effects for Flexible and Accelerated Probabilistic Programming in NumPyro <https://arxiv.org/abs/1912.11554>`_
+- blackjax: `Cabezas et al., BlackJAX: Composable Bayesian inference in JAX <https://arxiv.org/abs/2402.10797>`_
 
 
 Retrieval

@@ -20,8 +20,8 @@ import sys
 
 # -- Project information -----------------------------------------------------
 
-project = "TauREx"
-copyright = "2019, Ahmed Al-Refaie, Quentin Changeat, Ingo Waldmann, Giovanna Tinetti"
+project = "TauREx 4"
+copyright = "2019-2026, Ahmed Al-Refaie, Quentin Changeat, Ingo Waldmann, Giovanna Tinetti"
 author = "Ahmed Al-Refaie"
 
 # The short X.Y version
@@ -145,7 +145,7 @@ latex_elements = {
 # (source start file, target name, title,
 #  author, documentclass [howto, manual, or own class]).
 latex_documents = [
-    (master_doc, "taurex.tex", "taurex Documentation", "Ahmed Al-Refaie", "manual"),
+    (master_doc, "taurex.tex", "TauREx 4 Documentation", "Ahmed Al-Refaie", "manual"),
 ]
 
 
@@ -153,7 +153,7 @@ latex_documents = [
 
 # One entry per manual page. List of tuples
 # (source start file, name, description, authors, manual section).
-man_pages = [(master_doc, "TauREx 3", "TauREx 3 Documentation", [author], 1)]
+man_pages = [(master_doc, "TauREx 4", "TauREx 4 Documentation", [author], 1)]
 
 
 # -- Options for Texinfo output ----------------------------------------------

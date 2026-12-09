@@ -7,10 +7,10 @@
 This section deals with passing the forward model through
 some form of noise model.
 
-The instrument function in TauREx3 serves to generate
+The instrument function in TauREx 4 serves to generate
 a spectrum and noise from a forward model.
 
-Including a noise model in the TauREx3 input makes the output file capable
+Including a noise model in the TauREx 4 input makes the output file capable
 of being used as an observation in the retrieval. It is also capable
 of fitting itself (See :ref:`taurexspectrum`)
 

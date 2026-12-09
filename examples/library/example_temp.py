@@ -88,7 +88,7 @@ class ExampleTemperature(TemperatureProfile):
     # Here we can use the fitparam decorator
     # to create a retrievable parameter
     @fitparam(
-        param_name="A_temp",  # A unique identifier for TauREx3
+        param_name="A_temp",  # A unique identifier for TauREx 4
         param_latex="$A_{T}$",  # Latex form for plots
         default_bounds=[1e-20, 200],  # default bounds, always in linear space
         default_mode="log",

@@ -1,7 +1,7 @@
 # Contributor Guide
 
 Thank you for your interest in improving this project.
-This project is open-source under the [MIT license] and
+This project is open-source under the [BSD license] and
 welcomes contributions in the form of bug reports, feature requests, and pull requests.
 
 Here is a list of important resources for contributors:
@@ -12,9 +12,9 @@ Here is a list of important resources for contributors:
 - [Code of Conduct]
 
 [bsd license]: https://opensource.org/licenses/BSDv3
-[source code]: https://github.com/ucl-exoplanets/taurex3
-[documentation]: https://taurex3.readthedocs.io/
-[issue tracker]: https://github.com/ucl-exoplanets/taurex3/issues
+[source code]: https://github.com/taurex-space/taurex4
+[documentation]: https://taurex4.readthedocs.io/
+[issue tracker]: https://github.com/taurex-space/taurex4/issues
 
 ## How to report a bug
 
@@ -37,7 +37,7 @@ Request features on the [Issue Tracker].
 
 ## How to set up your development environment
 
-You need Python 3.9+ and the following tools:
+You need Python 3.10+ and the following tools:
 
 - [Poetry]
 - [Nox]
@@ -46,8 +46,12 @@ You need Python 3.9+ and the following tools:
 Install the package with development requirements:
 
 ```console
-$ poetry install
+$ poetry install --with dev
+$ poetry run pip install -e ".[differentiable]"
 ```
+
+The second command adds JAX and `blackjax` so the differentiable optimizer is
+available. If you do not need it, skip it.
 
 You can now run an interactive Python session,
 or the command-line interface:
@@ -90,7 +94,7 @@ If you prefer not to use Poetry for local unit tests, install the package and th
 test extra directly with pip:
 
 ```console
-$ python -m pip install -e .[test]
+$ python -m pip install -e ".[test]"
 $ pytest
 ```
 
@@ -120,14 +124,14 @@ $ nox --session=pre-commit -- install
 You can also run the same checks directly without Nox:
 
 ```console
-$ python -m pip install -e .[lint]
+$ python -m pip install -e ".[lint]"
 $ pre-commit run --all-files --hook-stage=manual
 ```
 
 It is recommended to open an issue before starting work on anything.
 This will allow a chance to talk it over with the owners and validate your approach.
 
-[pull request]: https://github.com/ucl-exoplanets/taurex3/pulls
+[pull request]: https://github.com/taurex-space/taurex4/pulls
 
 <!-- github-only -->
 

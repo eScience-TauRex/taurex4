@@ -72,7 +72,7 @@ class OpacityCache(Singleton):
     <MyNewOpacityFormat at 0x107a60be0>
 
 
-    Now TauREx3 will use it instead in all calculations!
+    Now TauREx 4 will use it instead in all calculations!
 
     """
 

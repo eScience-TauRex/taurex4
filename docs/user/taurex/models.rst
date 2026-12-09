@@ -4,7 +4,7 @@
 ``[Model]``
 ===========
 
-This header defines the type of forward model (FM) that will be computed by TauREx3.
+This header defines the type of forward model (FM) that will be computed by TauREx 4.
 There are several built-in forward ``model_type`` values:
     - ``transmission``
         - Transmission forward model

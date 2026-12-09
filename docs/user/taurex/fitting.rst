@@ -160,7 +160,7 @@ And fit it in log space using the ``mode`` option::
 .. caution::
 
     ``bounds`` *must* be given in linear space. Even if fitting
-    in log space. TauREx3 will automatically convert these bounds to
+    in log space. TauREx 4 will automatically convert these bounds to
     the correct fitting space.
 
 If we have a constant H2O chemistry in the atmosphere we can

@@ -42,7 +42,7 @@ class Binner(Loggable):
     The binner class deals with binning down spectra to different resolutions.
     It also provides a method to generate spectrum output format from a forward
     model result in the form of a dictionary.
-    Using this class does not need to be restricted to TauREx3 results and can
+    Using this class does not need to be restricted to TauREx 4 results and can
     be used to bin down any arbitrary spectra.
     """
 
@@ -110,7 +110,7 @@ class Binner(Loggable):
         raise NotImplementedError
 
     def bin_model(self, model_output: ModelOutputType) -> BinDownType:
-        """Bins down a TauREx3 forward model.
+        """Bins down a TauREx 4 forward model.
 
         This automatically splits the output and passes it to
         the :func:`bindown` function.
@@ -129,7 +129,7 @@ class Binner(Loggable):
         Parameters
         ----------
         model_output: :obj:`tuple`
-            Result from running a TauREx3 forward model
+            Result from running a TauREx 4 forward model
 
         Returns
         -------
@@ -150,14 +150,14 @@ class Binner(Loggable):
         that can be used to store to file. This can include
         storing the native and binned spectrum.
         Not necessary for the function of the class but useful for
-        full intergation into TauREx3, especially when storing results
+        full intergation into TauREx 4, especially when storing results
         from a retrieval.
         Can be overwritten to store more information.
 
         Parameters
         ----------
         model_output: :obj:`tuple`
-            Result from running a TauREx3 forward model
+            Result from running a TauREx 4 forward model
 
         output_size: :class:`~taurex.taurexdefs.OutputSize`
             Size of the output.

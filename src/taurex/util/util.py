@@ -263,7 +263,7 @@ def split_molecule_elements(  # noqa: C901
 
 
 def sanitize_molecule_string(molecule: str) -> str:
-    """Cleans a molecule string to match up with molecule naming in TauREx3.
+    """Cleans a molecule string to match up with molecule naming in TauREx 4.
 
     For example:
 
@@ -873,7 +873,7 @@ def class_from_keyword(keyword, class_filter=None):
 def class_for_name(class_name: str):
     """Converts a string to a class.
 
-    Searches TauREx3 registry of classes (including plugins) for name.
+    Searches TauREx 4 registry of classes (including plugins) for name.
 
 
 

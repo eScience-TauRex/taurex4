@@ -1,6 +1,6 @@
-=========================
+============================
 ``taurex`` Program Reference
-=========================
+============================
 
 This section documents the configuration and reference material for the
 standalone ``taurex`` program. If you are looking for a guided first run,
@@ -38,4 +38,5 @@ A full help message can be accessed with::
     Derive <derived>
     Mixins <mixins>
     Optimizer <optimizer>
+    Differentiable retrievals <differentiable>
     Plotting <plotting>

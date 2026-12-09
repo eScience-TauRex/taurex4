@@ -45,7 +45,7 @@ class LightcurveBinner(Binner):
         Parameters
         ----------
         model_output: obj:`tuple`
-            Result from running a TauREx3 lightcurve forward model
+            Result from running a TauREx 4 lightcurve forward model
 
         output_size: :class:`~taurex.taurexdefs.OutputSize`
             Size of the output.

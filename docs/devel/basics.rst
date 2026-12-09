@@ -4,7 +4,7 @@
 Basics
 ======
 
-There are some common rules when developing new components for TauREx 3.
+There are some common rules when developing new components for TauREx 4.
 These apply to the majority of components in the TauREx pipeline. The
 only major exception is the :class:`~taurex.opacity.opacity.Opacity` related
 classes that have a different system in place.

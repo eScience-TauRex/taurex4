@@ -7,7 +7,7 @@ Retreival Parameters
 Fitting
 -------
 
-TauREx 3 employs dynamic discovery of retrieval parameters.
+TauREx 4 employs dynamic discovery of retrieval parameters.
 When a new profile/chemistry etc is loaded into a forward model,
 they also advertise the parameters that can be retrieved.
 The forward model will collect and provide them to the

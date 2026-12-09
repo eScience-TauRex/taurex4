@@ -14,7 +14,7 @@ class KTableCache(Singleton):
 
     A singleton that loads and caches ktables as they are needed.
 
-    Now TauREx3 will use it instead in all calculations!
+    Now TauREx 4 will use it instead in all calculations!
 
     """
 

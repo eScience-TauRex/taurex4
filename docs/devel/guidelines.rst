@@ -8,12 +8,12 @@ Overview
 ---------
 
 Here we describe the development guidelines for
-TauREx 3 and some advice for those wishing to contribute.
-Since TauREx 3 is open-source, all contributions are welcome!!!
+TauREx 4 and some advice for those wishing to contribute.
+Since TauREx 4 is open-source, all contributions are welcome!!!
 
-Development on TauREx 3 should be focused on building and improving the framework.
+Development on TauREx 4 should be focused on building and improving the framework.
 New components (i.e. chemistries, profiles etc.) are generally not built directly
-into the TauREx 3 codebase.
+into the TauREx 4 codebase.
 
 We recommend building new components as Plugins. You can refer to the :ref:`buildplugin`
 guide.
@@ -33,7 +33,7 @@ Unit-testing
 ------------
 
 Unittesting is important in preserving sanity
-and code integrity. For TauREx 3 we employ
+and code integrity. For TauREx 4 we employ
 pytest_. When bugfixing, ensure
 unittests pass.
 
@@ -81,30 +81,22 @@ Source control
 ==============
 
 Git is the source control environment used.
-In particular, we follow the git-flow_ branching model internally.
-In this model, there are two long-lived branches:
-
-- ``master``: used for official releases. **Contributors should
-  not need to use it or care about it**
-
-- ``develop``: reflects the latest integrated changes for the next
-  release. This is the one that should be used as the base for
-  developing new features or fixing bugs.
-
+The repository has one long-lived branch, ``main``, which holds the integrated
+development history and the official releases. New work should be done on a
+feature branch and merged back through a pull request.
 
 For contributions we employ the Fork-and-Pull_ model:
 
-1. A contributor first forks_ the TauREx3 repo
+1. A contributor first forks_ the TauREx 4 repo
 2. They then clone their forked branch
-3. The contributor then commits and merges their changes into
-   their forked ``develop`` branch
-4. A Pull-Request_ is created against the official ``develop``
+3. The contributor then commits their changes to a feature branch
+4. A Pull-Request_ is created against the official ``main``
    branch
-5. Anyone interest can review and comment on the pull request,
+5. Anyone interested can review and comment on the pull request,
    and suggest changes. The contributor can continue to commit more
    changes until it is approved
 6. Once approved, the code is considered ready and the pull request
-   is merged into the official develop
+   is merged into ``main``
 
 
 .. _reStructuredText:  http://docutils.sourceforge.net/rst.html

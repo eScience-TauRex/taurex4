@@ -6,7 +6,7 @@ MPI
 run and perform retrievals.**
 
 **This is more of a help guide to getting mpi4py working
-successfully and is not specific to TauREx3**
+successfully and is not specific to TauREx 4**
 
 There are some optimizers
 that can make use of MPI to significantly speed up retrievals.
@@ -40,12 +40,12 @@ You should get a similar output like so::
     Hello, World! I am process 2 of 4 on blahblah.
     Hello, World! I am process 3 of 4 on blahblah.
 
-Then you are all set! Theres no need to reinstall TauREx3
+Then you are all set! Theres no need to reinstall TauREx 4
 as it will now import it successfully when run.
 
 .. tip::
 
-    TauREx3 actually
+    TauREx 4 actually
     suppresses text output from other processes so running under MPI
     will actually look its being run serially. In fact if you
     get multiple of the same outputs this is a surefire way to

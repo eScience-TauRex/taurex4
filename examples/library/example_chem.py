@@ -25,7 +25,7 @@ class ExampleChemistry(Chemistry):
     H2O_frac will be created. This will demonstrate the
     'programmatic way' of creating fitting parameters.
 
-    This class can be used in TauREx3 like so:
+    This class can be used in TauREx 4 like so:
 
     [Chemistry]
     chemistry_type = custom

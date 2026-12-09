@@ -23,7 +23,7 @@ Equilibrium Chemistry (ACE)
 ---------------------------
 
 .. warning::
-   This is no longer available in the base TauREx 3 since version 3.1.
+   This is no longer available in the base TauREx package since version 3.1.
    To use this you must install the ``acepython`` plugin.
 
 Free chemistry

@@ -271,7 +271,7 @@ def test_flat_mie_matches_numpy_model(data_path, observation, windowed, mix_rati
     """The flat deck reproduces the numpy overlap exactly.
 
     This is the invariant that matters: a retrieval must fit the same
-    likelihood as taurex3. The deck is the piecewise-linear overlap of each
+    likelihood as TauREx 4. The deck is the piecewise-linear overlap of each
     layer with ``[top, bottom]`` (the numpy plan), normalised by the largest
     overlap, so the spectrum has to match to round-off for every deck
     thickness and not just for a vanishing one. An earlier revision replaced

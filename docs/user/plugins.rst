@@ -39,7 +39,7 @@ contribution. Those features no
 longer require a separate plugin installation.
 
 Lets take chemistry for example. Assuming a fresh install,
-we can see what is available to use in TauREx 3 by writing in the command prompt::
+we can see what is available to use in TauREx 4 by writing in the command prompt::
 
     taurex --keywords chemistry
 
@@ -60,7 +60,7 @@ that loads the C++ library into python before blah blah blah. A considerable amo
 and likely someone else has solved the problem beforehand.
 This is what plugins solve!
 
-With 3.1, we can now install the full FastChem chemistry code into TauREx3 with a single command::
+Since TauREx 3.1, we can install the full FastChem chemistry code into TauREx 4 with a single command::
 
     pip install taurex_fastchem
 

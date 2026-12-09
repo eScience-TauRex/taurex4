@@ -68,7 +68,7 @@ PHOENIX
 
 Stellar emission spectrum is read from the PHOENIX_ library ``.fits.gz`` files and interpolated to the correct temperature.
 Any temperature outside of the range provided by PHOENIX will use a blackbody SED instead.
-The ``.fits.gz`` filenames must include the temperature as the first number. TauREx3 splits the filename
+The ``.fits.gz`` filenames must include the temperature as the first number. TauREx 4 splits the filename
 in terms of numbers so any text can be included in the beginning of the file name, therefore these are valid::
     lte05600.fits.gz  # 5600 Kelvin
     abunchofothertext-andanother-here05660-0.4_0.5.0.8.fits.gz #5660 Kelvin
