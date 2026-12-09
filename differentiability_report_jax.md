@@ -104,11 +104,11 @@ about `0.006` (acceptance 0.58), so a 16-leapfrog trajectory moves only
 two HMC transitions at a larger step accept nothing at all (the 8 Dec run
 logged acceptance 0.00).
 
-`smc_refresh_steps` (20 in `submit.sh`) therefore uses a different kernel: a
+`smc_refresh_steps` (40 in `submit.sh`) therefore uses a different kernel: a
 symmetric random walk at `beta = 1`, with a proposal that is half the Laplace
 covariance and half the particle covariance. A random-walk step costs one
 likelihood per particle, not the `smc_hmc_steps + 1` gradients of an HMC
-transition, so twenty steps are about one HMC stage (~5 minutes on the 50k
+transition, so forty steps are about two HMC stages (~4 minutes on the 50k
 fit). The Laplace half carries the prior-scale width of the flat directions the
 data leave free; the particle half carries the spread the particles actually
 have. The walk therefore moves along the cloud/chemistry valley and separates
@@ -127,8 +127,16 @@ was 2-3x narrower than MultiNest (`log_CO`, `log_CO2`, `log_H2O` standard
 deviations were 0.35-0.55 of the Laplace one). That is finite-particle
 resampling diversity, not the kernel, and the lever is `smc_target_ess`: 0.5
 keeps about twice as many distinct ancestors per stage and costs about 1.5x the
-stages. With six leapfrogs it is still ~26 minutes, so it is the first thing to
-try before more particles or a different kernel.
+stages. With six leapfrogs the full run took 31 minutes (job 30421839, 12
+stages, log Z 226.37 +/- 0.10, final ESS 1013/1024), so it is the first thing to
+try before more particles or a different kernel. The measured step at
+`beta = 1` is `0.0061` in whitened units, i.e. a six-leapfrog trajectory of only
+~`0.04` posterior sigma; the bounded step controller raises the step when there
+are fewer leapfrogs, so the trajectory length stays close and the leapfrog count
+is almost pure cost. `submit.sh` therefore defaults to **4 leapfrogs** (expect
+~25 minutes); the saved six-leapfrog output `output_50k_2n8r16c_jax_smc.hdf5` is
+the control to compare the posterior and log Z against, and
+`JAX_SMC_HMC_STEPS=3` is the next step if 4 matches.
 
 The samplers report the sample covariance; `smc` reports the weighted one. All
 three go through the usual `get_solution`, `get_samples` and `get_weights`, so
