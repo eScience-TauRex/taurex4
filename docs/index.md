@@ -18,7 +18,7 @@ end-before: <!-- github-only -->
 [documentation]: https://taurex4.readthedocs.io/en/latest/
 [issue tracker]: https://github.com/taurex-space/taurex4/issues
 [pip]: https://pip.pypa.io/
-[PyPI]: https://pypi.org/
+[pypi]: https://pypi.org/
 [command-line reference]: usage
 
 ```{toctree}

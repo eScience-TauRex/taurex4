@@ -278,7 +278,7 @@ class TransmissionModel(OneDForwardModel):
         absorption, tau = self.compute_absorption(tau, dz)
         return absorption, tau
 
-    def accumulate_path_matrix(
+    def accumulate_path_matrix(  # noqa: C901
         self,
         wngrid: npt.NDArray[np.float64],
         path_matrix: npt.NDArray[np.float64],

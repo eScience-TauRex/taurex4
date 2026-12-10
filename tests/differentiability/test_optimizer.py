@@ -223,9 +223,7 @@ def test_solution_stores_the_posterior_samples(optimizer, taurex_model, observat
         # weighted median is compared against and not numpy's unweighted one.
         from taurex.util import quantile_corner
 
-        expected = quantile_corner(
-            samples[:, idx], [0.5], weights=values["weights"]
-        )[0]
+        expected = quantile_corner(samples[:, idx], [0.5], weights=values["weights"])[0]
         assert param["value"] == pytest.approx(expected, rel=1e-12)
         assert param["sigma_m"] > 0.0
         assert param["sigma_p"] > 0.0
@@ -346,9 +344,7 @@ def test_multi_start_beats_a_single_bad_start(taurex_model, observation):
     )
 
 
-def test_mode_fit_polishes_a_stalled_lbfgs_with_adam(
-    data_path, observation, caplog
-):
+def test_mode_fit_polishes_a_stalled_lbfgs_with_adam(data_path, observation, caplog):
     """A line search that cannot make progress is backed by an Adam polish."""
     import logging
 
@@ -647,9 +643,7 @@ def test_hessian_covariance_is_capped_at_the_prior_variance():
         np.diag([1e6, 0.5, 1e-6])
     )
     eigenvalues = np.linalg.eigvalsh(covariance * variance_scale)
-    np.testing.assert_allclose(
-        eigenvalues, [1e-6, 2.0, np.pi**2 / 3.0], rtol=1e-9
-    )
+    np.testing.assert_allclose(eigenvalues, [1e-6, 2.0, np.pi**2 / 3.0], rtol=1e-9)
 
 
 def test_hessian_covariance_with_flat_directions_stays_usable():
@@ -926,9 +920,7 @@ def test_smc_recovers_a_one_parameter_posterior(taurex_model, observation):
     assert optimizer.log_evidence_error >= 0.0
 
 
-def test_smc_refreshes_the_resampled_particles_at_beta_one(
-    taurex_model, observation
-):
+def test_smc_refreshes_the_resampled_particles_at_beta_one(taurex_model, observation):
     """The post-ladder refresh returns equally weighted, moved particles."""
     optimizer = LaplaceOptimizer(
         num_samples=200,
@@ -1044,9 +1036,7 @@ def test_smc_mode_mixture_keeps_two_basins():
         return -jnp.log(left + right)
 
     starts = np.array([[-2.0, 0.0], [2.0, 0.0], [2.01, 0.0]])
-    scores = np.array(
-        [float(nuts_objective(jnp.asarray(point))) for point in starts]
-    )
+    scores = np.array([float(nuts_objective(jnp.asarray(point))) for point in starts])
     modes = optimizer._mode_mixture_from_starts(
         starts,
         scores,
@@ -1220,9 +1210,7 @@ def test_smc_handles_a_fitted_jitter(taurex_model, observation):
     assert np.isfinite(optimizer.log_evidence)
 
 
-def test_smc_polishes_a_moderate_proposal_without_tempering(
-    taurex_model, observation
-):
+def test_smc_polishes_a_moderate_proposal_without_tempering(taurex_model, observation):
     """A proposal below the shortcut ESS is resampled and polished, not tempered."""
     optimizer = LaplaceOptimizer(
         num_samples=96,
@@ -1260,9 +1248,7 @@ def test_smc_polishes_a_moderate_proposal_without_tempering(
     assert np.all(np.isfinite(samples))
 
 
-def test_smc_fits_the_mode_with_adam_and_carries_the_metric(
-    taurex_model, observation
-):
+def test_smc_fits_the_mode_with_adam_and_carries_the_metric(taurex_model, observation):
     """Adam replaces the quasi-Newton fit, and the particles supply the metric.
 
     Without an L-BFGS history there is no covariance to propose from, so the
@@ -1359,9 +1345,7 @@ def test_non_finite_log_likelihood_is_zero_weight_or_refused():
 
     positions = np.zeros((4, 2))
     log_like = np.array([-3.0, np.nan, -np.inf, 2.0])
-    cleaned = _sanitise_log_likelihood(
-        log_like, positions, lambda u: u, "stage 1"
-    )
+    cleaned = _sanitise_log_likelihood(log_like, positions, lambda u: u, "stage 1")
     assert np.array_equal(np.isfinite(cleaned), np.array([True, False, False, True]))
     assert cleaned[0] == -3.0 and cleaned[3] == 2.0
 
@@ -1469,9 +1453,7 @@ def test_nuts_pilot_blends_the_laplace_covariance(taurex_model, observation):
     )
     clean = np.asarray(atmosphere.spectrum(jnp.asarray(truth, dtype=jnp.float64)))
     generator = np.random.default_rng(11)
-    observation._obs_spectrum[:, 1] = clean + generator.normal(
-        0.0, 1e-4, clean.shape
-    )
+    observation._obs_spectrum[:, 1] = clean + generator.normal(0.0, 1e-4, clean.shape)
     optimizer.update_model(truth)
     optimizer.compute_fit()
 
@@ -1510,9 +1492,7 @@ def test_smc_pilot_blends_the_covariance(taurex_model, observation):
     )
     clean = np.asarray(atmosphere.spectrum(jnp.asarray(truth, dtype=jnp.float64)))
     generator = np.random.default_rng(12)
-    observation._obs_spectrum[:, 1] = clean + generator.normal(
-        0.0, 1e-4, clean.shape
-    )
+    observation._obs_spectrum[:, 1] = clean + generator.normal(0.0, 1e-4, clean.shape)
     optimizer.update_model(truth)
     optimizer.compute_fit()
 
@@ -1577,9 +1557,7 @@ def test_particle_metric_without_weights_is_the_unweighted_covariance():
     generator = np.random.default_rng(1)
     positions = generator.normal(0.0, 3.0, size=(300, 2))
     metric = LaplaceOptimizer._particle_metric(positions, None, np.eye(2))
-    expected = np.atleast_2d(
-        np.cov(positions, rowvar=False)
-    ) + 1e-6 * np.eye(2)
+    expected = np.atleast_2d(np.cov(positions, rowvar=False)) + 1e-6 * np.eye(2)
     assert np.allclose(metric, expected, rtol=1e-8, atol=1e-10)
 
 
@@ -1740,8 +1718,11 @@ def test_nuts_metric_summary_reports_the_warmup_metric():
 
 
 def test_annealed_metric_interpolates_the_precision():
-    """At beta=0 the metric is the prior, at beta=1 the posterior, and the
-    stiff likelihood direction survives any non-zero tempering."""
+    """Check the annealed metric interpolates the prior and posterior.
+
+    At beta=0 the metric is the prior, at beta=1 the posterior, and the stiff
+    likelihood direction survives any non-zero tempering.
+    """
     from taurex.differentiability.optimizer import _annealed_metric
 
     prior_covariance = (np.pi**2 / 3.0) * np.eye(2)
@@ -1761,8 +1742,11 @@ def test_annealed_metric_interpolates_the_precision():
 
 
 def test_blend_metric_precision_keeps_the_stiff_direction():
-    """Blending in precision space keeps a narrow direction a covariance
-    blend would wash out."""
+    """Check precision-space blending keeps a narrow direction.
+
+    Blending in precision space keeps a narrow direction a covariance blend
+    would wash out.
+    """
     from taurex.differentiability.optimizer import _blend_metric_precision
 
     narrow = np.diag([1e-6, 1.0])
@@ -1797,4 +1781,3 @@ def test_scout_starts_picks_a_high_posterior_point():
     assert scores[1] == max(scores[1:])
     assert scores[1] > scores[0]
     assert np.linalg.norm(np.asarray(starts[1]) - np.asarray(target)) < 1.0
-

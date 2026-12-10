@@ -8,6 +8,7 @@ from .conftest import build_model
 
 
 def test_debug(data_path, observation):
+    """Exercise the LeeMie plan diagnostics."""
     import jax.numpy as jnp
 
     model = build_model()

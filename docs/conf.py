@@ -21,7 +21,9 @@ import sys
 # -- Project information -----------------------------------------------------
 
 project = "TauREx 4"
-copyright = "2019-2026, Ahmed Al-Refaie, Quentin Changeat, Ingo Waldmann, Giovanna Tinetti"
+copyright = (
+    "2019-2026, Ahmed Al-Refaie, Quentin Changeat, Ingo Waldmann, Giovanna Tinetti"
+)
 author = "Ahmed Al-Refaie"
 
 # The short X.Y version

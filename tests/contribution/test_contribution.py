@@ -113,7 +113,7 @@ def test_path_matrix_matches_ragged_path_lengths():
 
 
 def test_path_matrix_accumulation_matches_loop():
-    """tau from a single matrix product matches the per-layer kernel."""
+    """Check that tau from a single matrix product matches the per-layer kernel."""
     nlayers, ngrid = 20, 32
     matrix, ragged = _synthetic_triangle(nlayers)
     density = np.linspace(0.5, 1.5, nlayers)
@@ -140,7 +140,7 @@ def test_path_matrix_accumulation_matches_loop():
 
 
 def test_cia_density_squared_matches_kernel():
-    """CIAContribution weights the cross-section by density squared."""
+    """Check that CIAContribution weights the cross-section by density squared."""
     from taurex.contributions.cia import contribute_cia_numpy
 
     nlayers, ngrid = 20, 32

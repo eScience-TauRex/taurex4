@@ -141,4 +141,4 @@ description.
 [issue tracker]: https://github.com/taurex-space/taurex4/issues
 [file an issue]: https://github.com/taurex-space/taurex4/issues
 [pip]: https://pip.pypa.io/
-[PyPI]: https://pypi.org/
+[pypi]: https://pypi.org/

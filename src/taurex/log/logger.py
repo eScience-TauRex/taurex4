@@ -45,9 +45,9 @@ class TimestampFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         """Add the timing fields and keep the record."""
-        record.wall_clock = datetime.datetime.fromtimestamp(
-            record.created
-        ).strftime("%H:%M:%S.%f")[:-3]
+        record.wall_clock = datetime.datetime.fromtimestamp(record.created).strftime(
+            "%H:%M:%S.%f"
+        )[:-3]
         record.elapsed = record.relativeCreated / 1000.0
         return True
 

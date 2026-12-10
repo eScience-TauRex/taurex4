@@ -11,6 +11,7 @@ from .test_model import _layer_midpoints
 
 
 def test_width(data_path, observation):
+    """Exercise the LeeMie sigmoid width."""
     import jax.numpy as jnp
 
     for width in (0.5, 0.25, 0.1, 0.05):

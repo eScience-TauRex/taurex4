@@ -14,8 +14,8 @@ import pytest
 
 from taurex.differentiability import Atmosphere
 
-from .conftest import add_leemie_deck
 from .conftest import add_flat_deck
+from .conftest import add_leemie_deck
 from .conftest import build_model
 from .conftest import build_thin_model
 from .conftest import compile_fit_params
@@ -292,9 +292,7 @@ def test_flat_mie_matches_numpy_model(data_path, observation, windowed, mix_rati
 
     _, expected, _, _ = model.model(wngrid=observation.wavenumberGrid)
 
-    np.testing.assert_allclose(
-        np.asarray(depth), expected, rtol=1e-10, atol=0.0
-    )
+    np.testing.assert_allclose(np.asarray(depth), expected, rtol=1e-10, atol=0.0)
 
 
 def test_leemie_forward_pass_compiles(data_path, observation):

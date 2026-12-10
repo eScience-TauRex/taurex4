@@ -298,9 +298,7 @@ def _tempering_increment(
     """
     fraction = float(target_fraction)
     if not 0.0 < fraction < 1.0:
-        raise ValueError(
-            f"target_fraction must lie in (0, 1), not {target_fraction!r}"
-        )
+        raise ValueError(f"target_fraction must lie in (0, 1), not {target_fraction!r}")
     values = np.asarray(log_like, dtype=float)
     target_log = np.log(fraction * values.size)
 
@@ -487,9 +485,7 @@ def _blend_metric_precision(
     if not _is_positive_definite(right):
         return left
     weight = float(np.clip(weight_second, 0.0, 1.0))
-    precision = (1.0 - weight) * np.linalg.inv(left) + weight * np.linalg.inv(
-        right
-    )
+    precision = (1.0 - weight) * np.linalg.inv(left) + weight * np.linalg.inv(right)
     precision = 0.5 * (precision + precision.T)
     metric = np.linalg.inv(precision)
     metric = 0.5 * (metric + metric.T)
@@ -526,29 +522,18 @@ def _merge_start_shards(
     """
     used = [shard for shard in shards if np.asarray(shard[0]).size > 0]
     if not used:
-        raise RuntimeError(
-            "the multi-start fit produced no starts on any rank"
-        )
-    maps = np.concatenate(
-        [np.asarray(shard[1], dtype=float) for shard in used], axis=0
-    )
+        raise RuntimeError("the multi-start fit produced no starts on any rank")
+    maps = np.concatenate([np.asarray(shard[1], dtype=float) for shard in used], axis=0)
     if maps.shape[1] != dimension:
         raise ValueError(
-            f"merged start maps have {maps.shape[1]} columns, expected "
-            f"{dimension}"
+            f"merged start maps have {maps.shape[1]} columns, expected " f"{dimension}"
         )
     gradient_norms = np.concatenate(
         [np.asarray(shard[3], dtype=float) for shard in used]
     )
-    steps = np.concatenate(
-        [np.asarray(shard[4], dtype=np.int64) for shard in used]
-    )
-    trials = np.concatenate(
-        [np.asarray(shard[5], dtype=np.int64) for shard in used]
-    )
-    scores = np.concatenate(
-        [np.asarray(shard[6], dtype=float) for shard in used]
-    )
+    steps = np.concatenate([np.asarray(shard[4], dtype=np.int64) for shard in used])
+    trials = np.concatenate([np.asarray(shard[5], dtype=np.int64) for shard in used])
+    scores = np.concatenate([np.asarray(shard[6], dtype=float) for shard in used])
     if used[0][2] is None:
         states = None
     else:
@@ -630,7 +615,8 @@ def _numpyro_modules() -> t.Tuple[t.Any, t.Any, t.Any, t.Any, t.Any]:
         import numpyro
         import numpyro.distributions as dist
         from numpyro.distributions import constraints
-        from numpyro.infer import MCMC, NUTS
+        from numpyro.infer import MCMC
+        from numpyro.infer import NUTS
     except ImportError as error:
         raise ImportError(_NUMPYRO_MISSING) from error
     return numpyro, dist, constraints, MCMC, NUTS
@@ -641,7 +627,7 @@ def _numpyro_model(
     centre: Array,
     factor: Array,
 ) -> t.Callable[[], None]:
-    """NumPyro model for the whitened target ``u = centre + factor @ v``.
+    """Build the NumPyro model for the whitened target ``u = centre + factor @ v``.
 
     The improper uniform in ``v`` plus ``numpyro.factor`` of the existing log
     density samples exactly the optimiser's objective: no prior is applied
@@ -653,9 +639,7 @@ def _numpyro_model(
     def model() -> None:
         v = numpyro.sample(
             "v",
-            dist.ImproperUniform(
-                constraints.real_vector, (), (dimension,)
-            ),
+            dist.ImproperUniform(constraints.real_vector, (), (dimension,)),
         )
         numpyro.factor("log_density", -objective(centre + factor @ v))
 
@@ -705,9 +689,7 @@ def _rank_rhat(chains: npt.NDArray[np.float64]) -> float:
         return float("nan")
     split = _split_chains(values)
     positive = _rhat_from_chains(_rank_normalise(split))
-    folded = _rhat_from_chains(
-        _rank_normalise(np.abs(split - np.median(values)))
-    )
+    folded = _rhat_from_chains(_rank_normalise(np.abs(split - np.median(values))))
     return max(positive, folded)
 
 
@@ -810,10 +792,7 @@ def _nuts_diagnostics(
         name
         for name, record in per_parameter.items()
         if not (np.isfinite(record["rhat"]) and record["rhat"] < _NUTS_MAX_RHAT)
-        or not (
-            np.isfinite(record["ess_bulk"])
-            and record["ess_bulk"] >= _NUTS_MIN_ESS
-        )
+        or not (np.isfinite(record["ess_bulk"]) and record["ess_bulk"] >= _NUTS_MIN_ESS)
     ]
     passed = (
         n_chains >= _NUTS_MIN_CHAINS
@@ -952,9 +931,7 @@ def _sanitise_log_likelihood(
     unusable = int(finite.size - np.count_nonzero(finite))
     if unusable == 0:
         return log_like
-    theta = np.asarray(
-        transform_of(jnp.asarray(positions[~finite], dtype=jnp.float64))
-    )
+    theta = np.asarray(transform_of(jnp.asarray(positions[~finite], dtype=jnp.float64)))
     detail = "; ".join(
         f"particle {int(index)} has log L {float(log_like[index])!r} at "
         f"parameters {np.array2string(theta[shown], precision=5)}"
@@ -1194,7 +1171,7 @@ class PriorTransform:
 class LaplaceOptimizer(Optimizer):
     """Retrieval by maximum a posteriori fit plus a Laplace approximation."""
 
-    def __init__(
+    def __init__(  # noqa: C901
         self,
         observed: t.Optional[BaseSpectrum] = None,
         model: t.Optional[ForwardModel] = None,
@@ -1675,8 +1652,7 @@ class LaplaceOptimizer(Optimizer):
         self.smc_fit_tolerance = float(smc_fit_tolerance)
         if self.smc_fit_tolerance <= 0.0:
             raise ValueError(
-                "smc_fit_tolerance must be positive, "
-                f"not {smc_fit_tolerance!r}"
+                "smc_fit_tolerance must be positive, " f"not {smc_fit_tolerance!r}"
             )
         self.smc_max_iterations = max(1, int(smc_max_iterations))
         self.prior_dominated_sigma = (
@@ -1720,8 +1696,7 @@ class LaplaceOptimizer(Optimizer):
         self.nuts_target_accept = float(nuts_target_accept)
         if not 0.0 < self.nuts_target_accept < 1.0:
             raise ValueError(
-                "nuts_target_accept must lie in (0, 1), "
-                f"not {nuts_target_accept!r}"
+                "nuts_target_accept must lie in (0, 1), " f"not {nuts_target_accept!r}"
             )
         self.nuts_find_step = _as_bool(nuts_find_step)
         self.nuts_chunk = max(0, int(nuts_chunk))
@@ -1751,8 +1726,7 @@ class LaplaceOptimizer(Optimizer):
         self.smc_fit = str(smc_fit).strip().lower()
         if self.smc_fit not in ("lbfgs", "adam", "none"):
             raise ValueError(
-                "smc_fit must be 'lbfgs', 'adam' or 'none', "
-                f"not {smc_fit!r}"
+                "smc_fit must be 'lbfgs', 'adam' or 'none', " f"not {smc_fit!r}"
             )
         if self.smc_fit == "none" and self.smc_start != "prior":
             raise ValueError(
@@ -1771,9 +1745,7 @@ class LaplaceOptimizer(Optimizer):
             )
         self.smc_max_delta = float(smc_max_delta)
         if not 0.0 < self.smc_max_delta <= 1.0:
-            raise ValueError(
-                f"smc_max_delta must lie in (0, 1], not {smc_max_delta!r}"
-            )
+            raise ValueError(f"smc_max_delta must lie in (0, 1], not {smc_max_delta!r}")
         self.smc_min_delta = float(smc_min_delta)
         if not 0.0 <= self.smc_min_delta <= self.smc_max_delta:
             raise ValueError(
@@ -1783,14 +1755,10 @@ class LaplaceOptimizer(Optimizer):
         self.smc_max_steps = max(1, int(smc_max_steps))
         self.smc_step_size = float(smc_step_size)
         if self.smc_step_size <= 0.0:
-            raise ValueError(
-                f"smc_step_size must be positive, not {smc_step_size!r}"
-            )
+            raise ValueError(f"smc_step_size must be positive, not {smc_step_size!r}")
         self.smc_batch_size = None if smc_batch_size is None else int(smc_batch_size)
         if self.smc_batch_size is not None and self.smc_batch_size < 1:
-            raise ValueError(
-                f"smc_batch_size must be positive, not {smc_batch_size!r}"
-            )
+            raise ValueError(f"smc_batch_size must be positive, not {smc_batch_size!r}")
         self.smc_population_weight = float(smc_population_weight)
         if self.smc_population_weight < 0.0:
             raise ValueError(
@@ -1812,9 +1780,7 @@ class LaplaceOptimizer(Optimizer):
             )
         self.pilot_blend = None if pilot_blend is None else float(pilot_blend)
         if self.pilot_blend is not None and not 0.0 <= self.pilot_blend <= 1.0:
-            raise ValueError(
-                f"pilot_blend must lie in [0, 1], not {pilot_blend!r}"
-            )
+            raise ValueError(f"pilot_blend must lie in [0, 1], not {pilot_blend!r}")
         self.jitter = _as_bool(jitter)
         self.jitter_scale = None if jitter_scale is None else float(jitter_scale)
 
@@ -1879,11 +1845,11 @@ class LaplaceOptimizer(Optimizer):
         parallel). That is what makes a second node halve the sampling wall
         time instead of idling.
         """
+        import logging
+
         from taurex.mpi import broadcast
         from taurex.mpi import get_rank
         from taurex.mpi import nprocs
-
-        import logging
 
         # The input-file driver leaves the root logger at CRITICAL so the numpy
         # model does not flood the log. Raising this optimizer's own logger is
@@ -1894,9 +1860,7 @@ class LaplaceOptimizer(Optimizer):
         # Which copy of the package is running. A retrieval on a cluster is
         # usually installed from a wheel or a copy of ``src``; printing the file
         # is the one line that says whether a reinstall took effect.
-        self.info(
-            "JAX optimizer [%s] loaded from %s", _OPTIMIZER_REVISION, __file__
-        )
+        self.info("JAX optimizer [%s] loaded from %s", _OPTIMIZER_REVISION, __file__)
 
         rank = get_rank()
         size = nprocs()
@@ -2065,12 +2029,9 @@ class LaplaceOptimizer(Optimizer):
                 error = jnp.sqrt(error**2 + size**2)
             physical = theta[..., : self._n_physical]
             value = (
-                -atmosphere.log_likelihood(physical, data=data, error=error)
-                - log_prior
+                -atmosphere.log_likelihood(physical, data=data, error=error) - log_prior
             )
-            return jnp.where(
-                jnp.isfinite(value), value, _NON_FINITE_OBJECTIVE
-            )
+            return jnp.where(jnp.isfinite(value), value, _NON_FINITE_OBJECTIVE)
 
         data = atmosphere.observation
         error = atmosphere.errors
@@ -2116,9 +2077,7 @@ class LaplaceOptimizer(Optimizer):
         def mode_objective(u: Array) -> Array:
             """Mode objective with every non-finite value given a finite penalty."""
             value = mode_objective_raw(u)
-            return jnp.where(
-                jnp.isfinite(value), value, _NON_FINITE_OBJECTIVE
-            )
+            return jnp.where(jnp.isfinite(value), value, _NON_FINITE_OBJECTIVE)
 
         def log_likelihood_u(u: Array) -> Array:
             """Log likelihood at an unconstrained vector.
@@ -2147,8 +2106,7 @@ class LaplaceOptimizer(Optimizer):
             """
             theta = parameters_of(u)
             log_prior = sum(
-                transform.log_prior(theta[..., index])
-                + transform.log_normalisation()
+                transform.log_prior(theta[..., index]) + transform.log_normalisation()
                 for index, transform in enumerate(transforms)
             )
             if jitter:
@@ -2174,14 +2132,10 @@ class LaplaceOptimizer(Optimizer):
         # most of the run doing it. The posterior comes from the particles, so
         # only SMC relaxes the stopping test.
         fit_tolerance = (
-            self.smc_fit_tolerance
-            if self.sampler == "smc"
-            else self.gradient_tolerance
+            self.smc_fit_tolerance if self.sampler == "smc" else self.gradient_tolerance
         )
         fit_iterations = (
-            self.smc_max_iterations
-            if self.sampler == "smc"
-            else self.max_iterations
+            self.smc_max_iterations if self.sampler == "smc" else self.max_iterations
         )
 
         def run(u0: Array) -> t.Tuple[Array, Array, Array, Array, Array]:
@@ -2249,9 +2203,7 @@ class LaplaceOptimizer(Optimizer):
                 # A non-finite model evaluation can produce an enormous
                 # gradient; clipping it keeps the line search from stepping
                 # across the whole prior.
-                gradient = jnp.clip(
-                    gradient, -_GRADIENT_CLIP, _GRADIENT_CLIP
-                )
+                gradient = jnp.clip(gradient, -_GRADIENT_CLIP, _GRADIENT_CLIP)
                 updates, new_state = solver.update(
                     gradient,
                     state,
@@ -2269,9 +2221,7 @@ class LaplaceOptimizer(Optimizer):
                 # batched loop stops only once the slowest start is done, and
                 # without this the extra steps would keep moving the starts that
                 # finished first away from their own optimum.
-                active = (gradient_norm > fit_tolerance) & (
-                    steps < fit_iterations
-                )
+                active = (gradient_norm > fit_tolerance) & (steps < fit_iterations)
                 u_next = jnp.where(active, u_next, u_current)
                 new_state = jax.tree.map(
                     lambda new, old: (
@@ -2288,9 +2238,7 @@ class LaplaceOptimizer(Optimizer):
                 # on a far starting point can be thousands of line-search
                 # trials.
                 improvement = previous_value - value
-                threshold = _FIT_PLATEAU_REL_TOL * jnp.maximum(
-                    1.0, jnp.abs(value)
-                )
+                threshold = _FIT_PLATEAU_REL_TOL * jnp.maximum(1.0, jnp.abs(value))
                 stale_next = jnp.where(
                     active & (improvement <= threshold),
                     stale + 1,
@@ -2337,15 +2285,11 @@ class LaplaceOptimizer(Optimizer):
             mixture proposal needs the other modes, and picking the best in
             numpy afterwards costs nothing.
             """
-            u_maps, states, gradient_norms, steps, trials = jax.lax.map(
-                run, starts
-            )
+            u_maps, states, gradient_norms, steps, trials = jax.lax.map(run, starts)
             scores = jax.lax.map(mode_objective, u_maps)
             return u_maps, states, gradient_norms, steps, trials, scores
 
-        def run_starts_adam(
-            starts: Array, iterations: int
-        ) -> t.Tuple[t.Any, ...]:
+        def run_starts_adam(starts: Array, iterations: int) -> t.Tuple[t.Any, ...]:
             """Fit every starting point with Adam instead of L-BFGS.
 
             Adam needs no line search and keeps no curvature history, so the
@@ -2384,9 +2328,7 @@ class LaplaceOptimizer(Optimizer):
                     updates, state = solver.update(gradient, state, point)
                     return optax.apply_updates(point, updates), state
 
-                point, _ = jax.lax.fori_loop(
-                    0, iterations, body, (u0, solver.init(u0))
-                )
+                point, _ = jax.lax.fori_loop(0, iterations, body, (u0, solver.init(u0)))
                 gradient = jnp.clip(
                     jax.grad(mode_objective)(point),
                     -_GRADIENT_CLIP,
@@ -2403,9 +2345,7 @@ class LaplaceOptimizer(Optimizer):
                 u_maps,
                 None,
                 gradient_norms,
-                jnp.full(
-                    (starts.shape[0],), iterations, dtype=jnp.int32
-                ),
+                jnp.full((starts.shape[0],), iterations, dtype=jnp.int32),
                 jnp.zeros((starts.shape[0],), dtype=jnp.int32),
                 scores,
             )
@@ -2417,9 +2357,7 @@ class LaplaceOptimizer(Optimizer):
                     key, u, log_prior_u, log_likelihood_u, mode_objective, dtype
                 )
             else:
-                noise = jax.random.normal(
-                    key, (self.n_starts, u.shape[0]), dtype=dtype
-                )
+                noise = jax.random.normal(key, (self.n_starts, u.shape[0]), dtype=dtype)
                 # The first start is always the point the input file holds.
                 noise = noise.at[0].set(0.0)
                 starts = u[None, :] + self.start_scale * noise
@@ -2439,9 +2377,11 @@ class LaplaceOptimizer(Optimizer):
 
         log_likelihood_of = jax.jit(log_like_of, device=self.device)
         solve = jax.jit(
-            run_starts
-            if self.smc_fit == "lbfgs"
-            else (lambda values: run_starts_adam(values, fit_iterations)),
+            (
+                run_starts
+                if self.smc_fit == "lbfgs"
+                else (lambda values: run_starts_adam(values, fit_iterations))
+            ),
             device=self.device,
         )
 
@@ -2467,9 +2407,7 @@ class LaplaceOptimizer(Optimizer):
             # Start i goes to rank i modulo the rank count, in increasing
             # order on each rank. With four starts on eight ranks the last four
             # ranks contribute nothing but still join the gather.
-            my_starts = np.flatnonzero(
-                np.arange(self.n_starts) % size == rank
-            )
+            my_starts = np.flatnonzero(np.arange(self.n_starts) % size == rank)
             shard_started = time.perf_counter()
             if my_starts.size:
                 (
@@ -2479,15 +2417,15 @@ class LaplaceOptimizer(Optimizer):
                     shard_steps,
                     shard_trials,
                     shard_scores,
-                ) = jax.block_until_ready(
-                    solve(starts[jnp.asarray(my_starts)])
-                )
+                ) = jax.block_until_ready(solve(starts[jnp.asarray(my_starts)]))
                 payload = (
                     my_starts,
                     np.asarray(shard_maps, dtype=float),
-                    None
-                    if shard_states is None
-                    else jax.tree.map(np.asarray, shard_states),
+                    (
+                        None
+                        if shard_states is None
+                        else jax.tree.map(np.asarray, shard_states)
+                    ),
                     np.asarray(shard_norms, dtype=float),
                     np.asarray(shard_steps, dtype=np.int64),
                     np.asarray(shard_trials, dtype=np.int64),
@@ -2520,11 +2458,7 @@ class LaplaceOptimizer(Optimizer):
                     "Mode fit: the %d starts are split over %d rank(s); each "
                     "rank fits one and the results are combined",
                     self.n_starts,
-                    sum(
-                        1
-                        for shard in shards
-                        if np.asarray(shard[0]).size > 0
-                    ),
+                    sum(1 for shard in shards if np.asarray(shard[0]).size > 0),
                 )
 
         u_map: t.Optional[Array] = None
@@ -2555,16 +2489,12 @@ class LaplaceOptimizer(Optimizer):
             self._map = np.asarray(theta_full[: self._n_physical]).copy()
             if jitter:
                 self._jitter_map = float(theta_full[self._n_physical])
-                error_effective = np.sqrt(
-                    np.asarray(error) ** 2 + self._jitter_map**2
-                )
+                error_effective = np.sqrt(np.asarray(error) ** 2 + self._jitter_map**2)
             else:
                 self._jitter_map = None
                 error_effective = error
             self._log_likelihood = float(
-                log_likelihood_of(
-                    theta_full[: self._n_physical], data, error_effective
-                )
+                log_likelihood_of(theta_full[: self._n_physical], data, error_effective)
             )
             self._log_posterior = -float(objective(u))
             self.info(
@@ -2670,7 +2600,9 @@ class LaplaceOptimizer(Optimizer):
                 # does not leave a worse gradient. An Adam point that merely
                 # wanders to a lower value with a larger gradient has no usable
                 # curvature for the proposal.
-                take = (np.asarray(adam_scores) < np.asarray(scores_all)[stalled_idx]) & (
+                take = (
+                    np.asarray(adam_scores) < np.asarray(scores_all)[stalled_idx]
+                ) & (
                     np.asarray(adam_gradient_norms)
                     <= np.maximum(gradient_norms_np[stalled_idx], 1.0)
                 )
@@ -2740,12 +2672,14 @@ class LaplaceOptimizer(Optimizer):
                 self.fit_time,
                 self.compile_time,
                 fit_gradient_norm,
-                "converged"
-                if fit_gradient_norm <= fit_tolerance
-                else (
-                    "stopped at the step limit"
-                    if self.iterations >= fit_iterations
-                    else "stopped on a plateau"
+                (
+                    "converged"
+                    if fit_gradient_norm <= fit_tolerance
+                    else (
+                        "stopped at the step limit"
+                        if self.iterations >= fit_iterations
+                        else "stopped on a plateau"
+                    )
                 ),
             )
             if self.iterations >= fit_iterations and (
@@ -2779,16 +2713,12 @@ class LaplaceOptimizer(Optimizer):
                 self._jitter_map = float(theta_full[self._n_physical])
                 # Host arithmetic: four operations on a vector of the length of
                 # the data, which are cheaper to compute than to dispatch.
-                error_effective = np.sqrt(
-                    np.asarray(error) ** 2 + self._jitter_map**2
-                )
+                error_effective = np.sqrt(np.asarray(error) ** 2 + self._jitter_map**2)
             else:
                 self._jitter_map = None
                 error_effective = error
             self._log_likelihood = float(
-                log_likelihood_of(
-                    theta_full[: self._n_physical], data, error_effective
-                )
+                log_likelihood_of(theta_full[: self._n_physical], data, error_effective)
             )
             # The compiled fit already returned the negative log posterior at
             # the point it kept, so it does not have to be evaluated again:
@@ -2972,9 +2902,7 @@ class LaplaceOptimizer(Optimizer):
                 # The mass matrix has to describe the same density the sampler
                 # targets, so the Hessian here includes the transform Jacobian.
                 full_hessian = np.asarray(hessian_of(u_map))
-                covariance, variance_scale = self._covariance_from_hessian(
-                    full_hessian
-                )
+                covariance, variance_scale = self._covariance_from_hessian(full_hessian)
                 if self.prior_dominated_sigma and variance_scale > 0.0:
                     prior_hessian = np.asarray(
                         jax.jit(jax.hessian(log_prior_u), device=self.device)(u_map)
@@ -2986,9 +2914,7 @@ class LaplaceOptimizer(Optimizer):
                     )
                     covariance = covariance_u / variance_scale
             else:
-                covariance, variance_scale = self._laplace_covariance(
-                    hessian_of, u_map
-                )
+                covariance, variance_scale = self._laplace_covariance(hessian_of, u_map)
             self._u_covariance = np.asarray(covariance) * variance_scale
             if self.sampler == "nuts" and self.pilot_samples > 0:
                 scale = float(variance_scale)
@@ -3156,8 +3082,7 @@ class LaplaceOptimizer(Optimizer):
             if covariances[index] is None or scores[index] > score_window:
                 continue
             if all(
-                np.linalg.norm(u_maps[index] - u_maps[kept])
-                > self.smc_mode_merge
+                np.linalg.norm(u_maps[index] - u_maps[kept]) > self.smc_mode_merge
                 for kept in chosen
             ):
                 chosen.append(int(index))
@@ -3198,7 +3123,7 @@ class LaplaceOptimizer(Optimizer):
             "log_mass": log_weights,
         }
 
-    def _run_smc(
+    def _run_smc(  # noqa: C901
         self,
         log_prior_fn: t.Callable[[Array], Array],
         log_likelihood_fn: t.Callable[[Array], Array],
@@ -3208,16 +3133,16 @@ class LaplaceOptimizer(Optimizer):
         lbfgs_covariance: t.Optional[npt.NDArray[np.float64]] = None,
         modes: t.Optional[t.Dict[str, t.Any]] = None,
     ) -> t.Tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
-        """Draw posterior samples and the evidence with tempered SMC.
+        r"""Draw posterior samples and the evidence with tempered SMC.
 
         Sequential Monte Carlo samples
 
         .. math::
 
-            \\pi_\\beta(u) \\propto p(u) \\, L(u)^\\beta
+            \pi_\beta(u) \propto p(u) \, L(u)^\beta
 
-        and raises :math:`\\beta` from its starting value to one. A tempering
-        stage chooses the largest increase of :math:`\\beta` that leaves
+        and raises :math:`\beta` from its starting value to one. A tempering
+        stage chooses the largest increase of :math:`\beta` that leaves
         ``smc_target_ess`` of the particles effective, reweights them by the
         likelihood increment, resamples, and moves every particle with the HMC
         kernel. The product of the stage normalising constants is the evidence.
@@ -3225,11 +3150,11 @@ class LaplaceOptimizer(Optimizer):
         The starting point is what makes this affordable. With
         ``smc_start='laplace'`` the particles come from a Student-t centred on
         the mode with the Laplace covariance, and the initial weights are
-        ``p(u) L(u)^\\beta / q(u)``. The effective sample size of those weights
+        ``p(u) L(u)^\beta / q(u)``. The effective sample size of those weights
         decides how much work is left: when the proposal already describes the
         posterior, the weights are the answer and the run spends no gradient
         at all; when it does not, the run starts at the largest
-        :math:`\\beta` whose weights are still effective and corrects the rest
+        :math:`\beta` whose weights are still effective and corrects the rest
         with HMC. Those weights are themselves an importance estimate of the
         evidence, and SMC makes it exact where the proposal fails.
 
@@ -3255,6 +3180,11 @@ class LaplaceOptimizer(Optimizer):
             Covariance of the unconstrained posterior, the proposal's scale
             and the HMC metric
 
+        lbfgs_covariance:
+            Optional inverse-Hessian approximation left by the L-BFGS mode
+            search, used as the proposal and HMC metric when the computed
+            covariance is not usable
+
         modes:
             Optional mixture built from the distinct modes of a multi-start
             fit (``u``, ``cov`` and ``weights``). When present, the proposal
@@ -3278,7 +3208,8 @@ class LaplaceOptimizer(Optimizer):
         from scipy import special as scipy_special
 
         dtype = jnp.float64
-        from taurex.mpi import get_rank, nprocs
+        from taurex.mpi import get_rank
+        from taurex.mpi import nprocs
 
         rank = get_rank()
         size = nprocs()
@@ -3338,6 +3269,7 @@ class LaplaceOptimizer(Optimizer):
             vectorised_batch = 1
         else:
             vectorised_batch = 0 if batch >= chunk else batch
+
         def log_likelihood_safe(u: Array) -> Array:
             """Log likelihood with every non-finite value reported as -inf.
 
@@ -3349,9 +3281,7 @@ class LaplaceOptimizer(Optimizer):
             value = log_likelihood_fn(u)
             return jnp.where(jnp.isfinite(value), value, -jnp.inf)
 
-        batched_likelihood = smc_base.map_fn(
-            log_likelihood_safe, vectorised_batch
-        )
+        batched_likelihood = smc_base.map_fn(log_likelihood_safe, vectorised_batch)
         if mpi:
             from mpi4py import MPI
 
@@ -3372,9 +3302,7 @@ class LaplaceOptimizer(Optimizer):
                 if rank == 0:
                     warm_started = time.perf_counter()
                     jax.block_until_ready(
-                        batched_likelihood(
-                            jnp.zeros((chunk, dimension), dtype=dtype)
-                        )
+                        batched_likelihood(jnp.zeros((chunk, dimension), dtype=dtype))
                     )
                     self.info(
                         "SMC: compiled the likelihood map once on rank 0 in "
@@ -3405,9 +3333,7 @@ class LaplaceOptimizer(Optimizer):
             ) -> npt.NDArray[np.float64]:
                 """Log likelihood of a batch of unconstrained vectors."""
                 return np.asarray(
-                    jax.block_until_ready(
-                        batched_likelihood(jnp.asarray(positions))
-                    )
+                    jax.block_until_ready(batched_likelihood(jnp.asarray(positions)))
                 )
 
         self.info(
@@ -3448,9 +3374,7 @@ class LaplaceOptimizer(Optimizer):
             )
 
         key = jax.random.PRNGKey(0 if self.seed is None else int(self.seed))
-        key, t_key, prior_key, chi_key, jitter_key, mix_key = jax.random.split(
-            key, 6
-        )
+        key, t_key, prior_key, chi_key, jitter_key, mix_key = jax.random.split(key, 6)
 
         covariance_np = np.asarray(covariance_u, dtype=float)
         covariance_np = 0.5 * (covariance_np + covariance_np.T)
@@ -3528,14 +3452,10 @@ class LaplaceOptimizer(Optimizer):
             if self.jitter:
                 magnitude = np.asarray(
                     jnp.abs(
-                        jax.random.normal(
-                            jitter_key, (particles_count,), dtype=dtype
-                        )
+                        jax.random.normal(jitter_key, (particles_count,), dtype=dtype)
                     )
                 )
-                positions[:, dimension - 1] = np.log(
-                    np.clip(magnitude, 1e-6, None)
-                )
+                positions[:, dimension - 1] = np.log(np.clip(magnitude, 1e-6, None))
             return positions
 
         start = "prior"
@@ -3558,9 +3478,7 @@ class LaplaceOptimizer(Optimizer):
             # ``1 / _SMC_PRIOR_MIX`` and the evidence no longer hinges on a
             # few tail draws.
             normal = np.asarray(
-                jax.random.normal(
-                    t_key, (particles_count, dimension), dtype=dtype
-                )
+                jax.random.normal(t_key, (particles_count, dimension), dtype=dtype)
             )
             chi = np.asarray(
                 jax.random.chisquare(
@@ -3614,9 +3532,7 @@ class LaplaceOptimizer(Optimizer):
                 mode_cov = np.concatenate(
                     [
                         mode_cov,
-                        np.repeat(
-                            scout_cov[None, :, :], n_scout_components, axis=0
-                        ),
+                        np.repeat(scout_cov[None, :, :], n_scout_components, axis=0),
                     ],
                     axis=0,
                 )
@@ -3811,9 +3727,7 @@ class LaplaceOptimizer(Optimizer):
                     "ranks": size,
                     "particles": particles_count,
                 }
-                weights = np.exp(
-                    log_full - scipy_special.logsumexp(log_full)
-                )
+                weights = np.exp(log_full - scipy_special.logsumexp(log_full))
                 self.info(
                     "SMC: the Laplace/prior mixture keeps ESS %.0f/%d, so its "
                     "weighted particles are the posterior and the evidence; "
@@ -3852,8 +3766,7 @@ class LaplaceOptimizer(Optimizer):
                     scipy_special.logsumexp(log_full) - np.log(particles_count)
                 )
                 log_evidence_variance = (
-                    max(particles_count / proposal_ess - 1.0, 0.0)
-                    / particles_count
+                    max(particles_count / proposal_ess - 1.0, 0.0) / particles_count
                 )
                 self.info(
                     "SMC: proposal ESS %.0f/%d is below the shortcut target; "
@@ -3889,8 +3802,7 @@ class LaplaceOptimizer(Optimizer):
                         - log_proposal
                     )
                     log_evidence = float(
-                        scipy_special.logsumexp(log_weights)
-                        - np.log(particles_count)
+                        scipy_special.logsumexp(log_weights) - np.log(particles_count)
                     )
                     ess0 = log_ess(log_weights)
                     log_evidence_variance = (
@@ -3920,10 +3832,7 @@ class LaplaceOptimizer(Optimizer):
             grid = np.linspace(0.0, 1.0, 21)[:-1]
             with np.errstate(invalid="ignore", over="ignore"):
                 ess_grid = np.array(
-                    [
-                        log_ess(_tempered_log_weights(beta, log_like))
-                        for beta in grid
-                    ]
+                    [log_ess(_tempered_log_weights(beta, log_like)) for beta in grid]
                 )
             usable = max(2.0, 0.25 * self.smc_target_ess * particles_count)
             qualifying = grid[ess_grid >= usable]
@@ -4043,9 +3952,7 @@ class LaplaceOptimizer(Optimizer):
                 remaining,
                 smc_solver.dichotomy,
             )
-            lower = jnp.minimum(
-                jnp.asarray(self.smc_min_delta, dtype=dtype), remaining
-            )
+            lower = jnp.minimum(jnp.asarray(self.smc_min_delta, dtype=dtype), remaining)
             delta = jnp.clip(delta, lower, remaining)
             return smc_kernel(
                 stage_key,
@@ -4108,9 +4015,7 @@ class LaplaceOptimizer(Optimizer):
             # remaining temperature range. Capping the increment is what keeps
             # a weak likelihood from jumping straight to beta = 1 after one
             # round of transitions.
-            remaining = jnp.asarray(
-                min(self.smc_max_delta, 1.0 - beta), dtype=dtype
-            )
+            remaining = jnp.asarray(min(self.smc_max_delta, 1.0 - beta), dtype=dtype)
             step_size = jnp.asarray([np.exp(log_step)], dtype=dtype)
             state, info = one_stage(
                 stage_key,
@@ -4167,9 +4072,9 @@ class LaplaceOptimizer(Optimizer):
                 population,
                 min(1.0, self.smc_population_weight * beta),
             )
-            log_evidence_variance += max(
-                particles_count / max(ess_value, 1.0) - 1.0, 0.0
-            ) / particles_count
+            log_evidence_variance += (
+                max(particles_count / max(ess_value, 1.0) - 1.0, 0.0) / particles_count
+            )
 
             acceptance = info.update_info.acceptance_rate
             accepted = float(jnp.mean(acceptance))
@@ -4236,9 +4141,7 @@ class LaplaceOptimizer(Optimizer):
                 covariance=covariance_np,
                 log_prior_fn=log_prior_fn,
                 local_likelihood=lambda values: np.asarray(
-                    jax.block_until_ready(
-                        batched_likelihood(jnp.asarray(values))
-                    )
+                    jax.block_until_ready(batched_likelihood(jnp.asarray(values)))
                 ),
                 local_slice=slice(0, particles_count),
                 gather=lambda refreshed: refreshed,
@@ -4246,9 +4149,7 @@ class LaplaceOptimizer(Optimizer):
             refresh_steps_done = self.smc_refresh_steps
             state = smc_tempered.TemperedSMCState(
                 jnp.asarray(positions_np, dtype=dtype),
-                jnp.full(
-                    particles_count, 1.0 / particles_count, dtype=dtype
-                ),
+                jnp.full(particles_count, 1.0 / particles_count, dtype=dtype),
                 jnp.asarray(1.0, dtype=dtype),
             )
             self.info(
@@ -4309,7 +4210,7 @@ class LaplaceOptimizer(Optimizer):
         )
         return samples, weights
 
-    def _run_smc_sharded(
+    def _run_smc_sharded(  # noqa: C901
         self,
         log_prior_fn: t.Callable[[Array], Array],
         log_likelihood_fn: t.Callable[[Array], Array],
@@ -4392,6 +4293,9 @@ class LaplaceOptimizer(Optimizer):
         proposal_ess:
             Proposal effective sample size for the diagnostics
 
+        k_hat:
+            Pareto tail-index diagnostic of the proposal weights
+
         Returns
         -------
         samples, weights:
@@ -4423,9 +4327,7 @@ class LaplaceOptimizer(Optimizer):
             """Log likelihood of the global particles, one shard per rank."""
             local = np.asarray(
                 jax.block_until_ready(
-                    batched_likelihood(
-                        jnp.asarray(global_positions[local_slice])
-                    )
+                    batched_likelihood(jnp.asarray(global_positions[local_slice]))
                 )
             )
             return gather(local)
@@ -4438,9 +4340,7 @@ class LaplaceOptimizer(Optimizer):
                 rng = np.random.default_rng(
                     (0 if self.seed is None else int(self.seed)) + seed_offset
                 )
-                points = (
-                    rng.random() + np.arange(particles_count)
-                ) / particles_count
+                points = (rng.random() + np.arange(particles_count)) / particles_count
                 cumulative = np.cumsum(weights)
                 cumulative[-1] = 1.0
                 indices = np.searchsorted(cumulative, points)
@@ -4597,11 +4497,14 @@ class LaplaceOptimizer(Optimizer):
             weights = np.full(particles_count, 1.0 / particles_count)
             ess_value = float(particles_count)
             stage = 1
-            accepted = float(
-                comm.allreduce(
-                    float(jnp.mean(local_acceptance)) * chunk, op=MPI.SUM
+            accepted = (
+                float(
+                    comm.allreduce(
+                        float(jnp.mean(local_acceptance)) * chunk, op=MPI.SUM
+                    )
                 )
-            ) / particles_count
+                / particles_count
+            )
             if rank == 0:
                 self.info(
                     "SMC: polished the resampled proposal with one HMC "
@@ -4644,22 +4547,21 @@ class LaplaceOptimizer(Optimizer):
                 delta = max(delta, min(self.smc_min_delta, remaining))
             log_increment = _tempered_log_weights(delta, log_like)
             log_z += float(
-                scipy_special.logsumexp(log_increment)
-                - np.log(particles_count)
+                scipy_special.logsumexp(log_increment) - np.log(particles_count)
             )
-            weights = np.exp(
-                log_increment - scipy_special.logsumexp(log_increment)
-            )
+            weights = np.exp(log_increment - scipy_special.logsumexp(log_increment))
             ess_value = 1.0 / float(np.sum(weights**2))
             log_z_variance += (
-                max(particles_count / max(ess_value, 1.0) - 1.0, 0.0)
+                max(particles_count / max(ess_value, 1.0) - 1.0, 0.0) / particles_count
+            )
+            accepted = (
+                float(
+                    comm.allreduce(
+                        float(jnp.mean(local_acceptance)) * chunk, op=MPI.SUM
+                    )
+                )
                 / particles_count
             )
-            accepted = float(
-                comm.allreduce(
-                    float(jnp.mean(local_acceptance)) * chunk, op=MPI.SUM
-                )
-            ) / particles_count
             if not warned_accept and accepted < 0.01 and rank == 0:
                 warned_accept = True
                 self.warning(
@@ -4741,9 +4643,7 @@ class LaplaceOptimizer(Optimizer):
                 covariance=covariance_np,
                 log_prior_fn=log_prior_fn,
                 local_likelihood=lambda values: np.asarray(
-                    jax.block_until_ready(
-                        batched_likelihood(jnp.asarray(values))
-                    )
+                    jax.block_until_ready(batched_likelihood(jnp.asarray(values)))
                 ),
                 local_slice=local_slice,
                 gather=gather,
@@ -4871,9 +4771,7 @@ class LaplaceOptimizer(Optimizer):
         model = _numpyro_model(objective, u_map_j, factor_j)
 
         doublings = min(self.max_num_doublings, 6)
-        key = jax.random.PRNGKey(
-            0 if self.seed is None else int(self.seed) + 1
-        )
+        key = jax.random.PRNGKey(0 if self.seed is None else int(self.seed) + 1)
         self.info(
             "Pilot: %d NUTS draws after %d warm-up steps from the mode, at "
             "most %d leapfrog doublings",
@@ -4891,14 +4789,10 @@ class LaplaceOptimizer(Optimizer):
         )
         sampler.run(
             key,
-            init_params={
-                "v": jnp.zeros(dimension, dtype=jnp.float64)
-            },
+            init_params={"v": jnp.zeros(dimension, dtype=jnp.float64)},
         )
         positions_v = np.asarray(
-            jax.block_until_ready(
-                sampler.get_samples(group_by_chain=True)["v"]
-            )
+            jax.block_until_ready(sampler.get_samples(group_by_chain=True)["v"])
         ).reshape(self.pilot_samples, dimension)
         if not np.all(np.isfinite(positions_v)):
             self.warning(
@@ -4974,9 +4868,7 @@ class LaplaceOptimizer(Optimizer):
         theta_chains = np.asarray(transform_of(positions_chains))
         local_chains = theta_chains[..., : self._n_physical]
         pieces = allgather(local_chains)
-        all_chains = (
-            np.concatenate(pieces, axis=0) if len(pieces) > 1 else pieces[0]
-        )
+        all_chains = np.concatenate(pieces, axis=0) if len(pieces) > 1 else pieces[0]
         gathered = allgather(np.asarray([divergences], dtype=np.int64))
         total_divergences = int(sum(int(value[0]) for value in gathered))
         diagnostics = _nuts_diagnostics(
@@ -5017,9 +4909,11 @@ class LaplaceOptimizer(Optimizer):
             self.warning(
                 "NUTS: convergence not established (%s); the draws "
                 "should not be read as a converged posterior",
-                ", ".join(diagnostics["failing_parameters"])
-                if diagnostics["failing_parameters"]
-                else "few chains, low ESS, or divergent transitions",
+                (
+                    ", ".join(diagnostics["failing_parameters"])
+                    if diagnostics["failing_parameters"]
+                    else "few chains, low ESS, or divergent transitions"
+                ),
             )
         return all_chains.reshape(-1, self._n_physical)
 
@@ -5090,7 +4984,7 @@ class LaplaceOptimizer(Optimizer):
         summary["metric_mean"] = float(np.nanmean(eigenvalues))
         return summary
 
-    def _run_nuts(
+    def _run_nuts(  # noqa: C901
         self,
         objective: t.Callable[[Array], Array],
         u_map: Array,
@@ -5146,11 +5040,12 @@ class LaplaceOptimizer(Optimizer):
         warmup_keys = jax.random.split(key, self.num_chains)[
             chain_offset : chain_offset + chains_here
         ]
-        starts = jax.vmap(
-            lambda k: jax.random.normal(
-                k, (dimension,), dtype=covariance_u.dtype
-            )
-        )(warmup_keys) * _NUTS_INIT_SCALE
+        starts = (
+            jax.vmap(
+                lambda k: jax.random.normal(k, (dimension,), dtype=covariance_u.dtype)
+            )(warmup_keys)
+            * _NUTS_INIT_SCALE
+        )
         if chain_offset == 0:
             starts = starts.at[0].set(0.0)
         # A single chain must be handed to NumPyro without a leading chain axis
@@ -5202,9 +5097,7 @@ class LaplaceOptimizer(Optimizer):
             # One bar, on rank 0, and only when the draws are one chunk: with
             # several chunks the per-chunk log lines are the progress report,
             # and interleaved carriage-return bars would be unreadable.
-            progress_bar=bool(
-                self.nuts_progress and rank == 0 and n_chunks == 1
-            ),
+            progress_bar=bool(self.nuts_progress and rank == 0 and n_chunks == 1),
         )
         started = time.perf_counter()
         sampler.warmup(run_key, init_params=init_params)
@@ -5272,9 +5165,7 @@ class LaplaceOptimizer(Optimizer):
                 extra_fields=("diverging", "num_steps", "accept_prob"),
             )
             samples = np.asarray(
-                jax.block_until_ready(
-                    sampler.get_samples(group_by_chain=True)["v"]
-                )
+                jax.block_until_ready(sampler.get_samples(group_by_chain=True)["v"])
             )
             # ``get_samples(group_by_chain=True)`` gains a singleton chain axis
             # for a single chain; reshape to the contract every branch expects.
@@ -5633,8 +5524,7 @@ class LaplaceOptimizer(Optimizer):
         for index in order:
             candidate = points[index]
             if any(
-                float(np.linalg.norm(candidate - kept)) < spacing
-                for kept in centres
+                float(np.linalg.norm(candidate - kept)) < spacing for kept in centres
             ):
                 continue
             centres.append(candidate)
@@ -5669,11 +5559,7 @@ class LaplaceOptimizer(Optimizer):
             centre_array.shape[0],
             points.shape[0],
             float(height_array.max() - height_array.min()),
-            float(
-                np.max(
-                    np.linalg.norm(centre_array - mean, axis=1)
-                )
-            ),
+            float(np.max(np.linalg.norm(centre_array - mean, axis=1))),
         )
         return centre_array, covariance, weights
 
@@ -5725,9 +5611,7 @@ class LaplaceOptimizer(Optimizer):
             # particles do have, so the next stage does not inherit a metric
             # that freezes the HMC move.
             average = 0.5 * (weight / total) + 0.5 / count
-        covariance = np.atleast_2d(
-            np.cov(population, rowvar=False, aweights=average)
-        )
+        covariance = np.atleast_2d(np.cov(population, rowvar=False, aweights=average))
         covariance = 0.5 * (covariance + covariance.T)
         covariance = covariance + 1e-6 * np.eye(covariance.shape[0])
         if not LaplaceOptimizer._is_usable_covariance(covariance):
@@ -5750,9 +5634,7 @@ class LaplaceOptimizer(Optimizer):
             [npt.NDArray[np.float64]], npt.NDArray[np.float64]
         ],
         local_slice: slice,
-        gather: t.Callable[
-            [npt.NDArray[np.float64]], npt.NDArray[np.float64]
-        ],
+        gather: t.Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]],
         seed_offset: int = 0,
     ) -> t.Tuple[npt.NDArray[np.float64], float]:
         """De-duplicate the resampled particles with random-walk Metropolis.
@@ -5821,9 +5703,7 @@ class LaplaceOptimizer(Optimizer):
         def target_of(values: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
             """Log posterior density of a local batch at beta = 1."""
             prior = np.asarray(
-                jax.block_until_ready(
-                    jax.vmap(log_prior_fn)(jnp.asarray(values))
-                )
+                jax.block_until_ready(jax.vmap(log_prior_fn)(jnp.asarray(values)))
             )
             return prior + np.asarray(local_likelihood(values), dtype=float)
 
@@ -5831,9 +5711,7 @@ class LaplaceOptimizer(Optimizer):
         base = 0 if self.seed is None else int(self.seed)
         accepted = 0.0
         for step in range(self.smc_refresh_steps):
-            rng = np.random.default_rng(
-                base + seed_offset + 1009 * (step + 1)
-            )
+            rng = np.random.default_rng(base + seed_offset + 1009 * (step + 1))
             proposal_pos = local + rng.standard_normal(local.shape) @ factor.T
             target_p = target_of(proposal_pos)
             log_alpha = target_p - target
@@ -6228,7 +6106,7 @@ class LaplaceOptimizer(Optimizer):
         theta = transform_of(jnp.asarray(draws))
         return np.asarray(theta).copy()
 
-    def _scout_starts(
+    def _scout_starts(  # noqa: C901
         self,
         key: Array,
         u0: Array,
@@ -6334,9 +6212,7 @@ class LaplaceOptimizer(Optimizer):
             if stop > start:
                 local = np.asarray(
                     jax.block_until_ready(
-                        jax.jit(score_all, device=self.device)(
-                            points[start:stop]
-                        )
+                        jax.jit(score_all, device=self.device)(points[start:stop])
                     ),
                     dtype=float,
                 )
@@ -6345,9 +6221,7 @@ class LaplaceOptimizer(Optimizer):
             scores = np.concatenate(allgather(local))
         else:
             scores = np.asarray(
-                jax.block_until_ready(
-                    jax.jit(score_all, device=self.device)(points)
-                ),
+                jax.block_until_ready(jax.jit(score_all, device=self.device)(points)),
                 dtype=float,
             )
         points_np = np.asarray(points, dtype=float)
@@ -6369,15 +6243,12 @@ class LaplaceOptimizer(Optimizer):
                 self.n_scout,
             )
             noise = np.asarray(
-                jax.random.normal(
-                    key, (self.n_starts - 1, dimension), dtype=dtype
-                )
+                jax.random.normal(key, (self.n_starts - 1, dimension), dtype=dtype)
             )
             starts_np = np.vstack(
                 [
                     np.asarray(u0, dtype=float)[None, :],
-                    np.asarray(u0, dtype=float)[None, :]
-                    + self.start_scale * noise,
+                    np.asarray(u0, dtype=float)[None, :] + self.start_scale * noise,
                 ]
             )
             return jnp.asarray(starts_np, dtype=dtype)
@@ -6428,9 +6299,7 @@ class LaplaceOptimizer(Optimizer):
                 )
             else:
                 local_gradients = np.empty(0, dtype=float)
-            candidate_gradients = np.concatenate(
-                allgather(local_gradients)
-            )
+            candidate_gradients = np.concatenate(allgather(local_gradients))
         else:
             candidate_gradients = np.asarray(
                 jax.block_until_ready(
@@ -6442,7 +6311,7 @@ class LaplaceOptimizer(Optimizer):
             )
         smooth = [
             int(candidate)
-            for candidate, norm in zip(candidates, candidate_gradients)
+            for candidate, norm in zip(candidates, candidate_gradients, strict=True)
             if np.isfinite(norm) and norm <= _SCOUT_GRADIENT_CAP
         ]
         finite_gradients = candidate_gradients[np.isfinite(candidate_gradients)]
@@ -6487,8 +6356,7 @@ class LaplaceOptimizer(Optimizer):
         for index in order:
             candidate = points_np[index]
             if any(
-                float(np.linalg.norm(candidate - kept)) < spacing
-                for kept in chosen
+                float(np.linalg.norm(candidate - kept)) < spacing for kept in chosen
             ):
                 continue
             chosen.append(candidate)
@@ -6503,9 +6371,7 @@ class LaplaceOptimizer(Optimizer):
                 base = np.asarray(chosen, dtype=float)
                 key, jitter_key = jax.random.split(key)
                 noise = np.asarray(
-                    jax.random.normal(
-                        jitter_key, (fill, dimension), dtype=dtype
-                    )
+                    jax.random.normal(jitter_key, (fill, dimension), dtype=dtype)
                 ) * (0.25 * max(self.start_scale, 0.1))
                 extra = base[np.arange(fill) % base.shape[0]] + noise
                 chosen.extend(list(extra))
