@@ -1,17 +1,31 @@
-# TauREx 4
+<p align="center">
+  <img src="https://raw.githubusercontent.com/taurex-space/taurex4/main/docs/_static/taurex4_logo.svg" alt="TauREx 4 logo" width="150">
+</p>
 
-[![PyPI](https://img.shields.io/pypi/v/taurex.svg)][pypi_]
-[![Status](https://img.shields.io/pypi/status/taurex.svg)][status]
-[![Python Version](https://img.shields.io/pypi/pyversions/taurex)][python version]
-[![License](https://img.shields.io/pypi/l/taurex)][license]
+<h1 align="center">TauREx 4</h1>
 
-[![Read the documentation at https://taurex4.readthedocs.io/](https://img.shields.io/readthedocs/taurex4/latest.svg?label=Read%20the%20Docs)][read the docs]
-[![docs (dev)](https://img.shields.io/badge/docs-%28dev%29-4f6d8a?style=flat-square)][dev-docs]
-[![Tests](https://github.com/taurex-space/taurex4/workflows/Tests/badge.svg)][tests]
-[![Codecov](https://codecov.io/gh/taurex-space/taurex4/branch/main/graph/badge.svg)][codecov]
+<p align="center">
+  <em>Differentiable, fully Bayesian atmospheric retrievals for exoplanets.</em>
+</p>
 
-[![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit&logoColor=white)][pre-commit]
-[![Black](https://img.shields.io/badge/code%20style-black-000000.svg)][black]
+<p align="center">
+  <a href="https://pypi.org/project/taurex/"><img src="https://img.shields.io/pypi/v/taurex.svg" alt="PyPI"></a>
+  <a href="https://pypi.org/project/taurex/"><img src="https://img.shields.io/pypi/status/taurex.svg" alt="Status"></a>
+  <a href="https://pypi.org/project/taurex"><img src="https://img.shields.io/pypi/pyversions/taurex" alt="Python Version"></a>
+  <a href="https://pypi.org/project/taurex"><img src="https://img.shields.io/pypi/l/taurex" alt="License"></a>
+</p>
+
+<p align="center">
+  <a href="https://taurex4.readthedocs.io/"><img src="https://img.shields.io/readthedocs/taurex4/latest.svg?label=Read%20the%20Docs" alt="Read the Docs"></a>
+  <a href="https://taurex-space.github.io/taurex4/"><img src="https://img.shields.io/badge/docs-%28dev%29-4f6d8a?style=flat-square" alt="docs (dev)"></a>
+  <a href="https://github.com/taurex-space/taurex4/actions?workflow=Tests"><img src="https://github.com/taurex-space/taurex4/workflows/Tests/badge.svg" alt="Tests"></a>
+  <a href="https://app.codecov.io/gh/taurex-space/taurex4"><img src="https://codecov.io/gh/taurex-space/taurex4/branch/main/graph/badge.svg" alt="Codecov"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/pre-commit/pre-commit"><img src="https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit&logoColor=white" alt="pre-commit"></a>
+  <a href="https://github.com/psf/black"><img src="https://img.shields.io/badge/code%20style-black-000000.svg" alt="Black"></a>
+</p>
 
 [pypi_]: https://pypi.org/project/taurex/
 [status]: https://pypi.org/project/taurex/

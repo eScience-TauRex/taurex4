@@ -121,6 +121,7 @@ snakeviz = "^2.2.2"
 nbsphinx = "^0.9.6"
 
 [tool.pytest.ini_options]
+testpaths = ["tests"]
 markers = [
     "slow: Slow running tests, deselect with ('-m \"not slow\"')"
 ]

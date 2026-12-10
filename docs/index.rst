@@ -16,7 +16,9 @@
 TauREx |version| - A differentiable exoplanet retrieval framework
 =================================================================
 
-    |image1|
+.. image:: _static/taurex4_logo.svg
+    :align: center
+    :height: 170
 
 TauREx 4 (Tau Retrieval for Exoplanets) is an open-source,
 fully Bayesian inverse atmospheric retrieval framework licensed
@@ -75,7 +77,3 @@ Looking for more learning material?
 
 ----------------------------------
 :Release: |release|
-
-.. |image1| image::  _static/taurex_logo.png
-    :align: middle
-    :height: 180

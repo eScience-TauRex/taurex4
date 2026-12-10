@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 512 512" role="img" aria-labelledby="tr-title tr-desc">
+  <title id="tr-title">TauREx 4</title>
+  <desc id="tr-desc">Circular TauREx 4 logo: a warm gradient ring around a dark disc, holding the curved T of the original TauREx mark and the numeral 4.</desc>
+  <defs>
+    <linearGradient id="tr-ring" x1="92" y1="92" x2="420" y2="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFC000"/>
+      <stop offset="0.55" stop-color="#DE5200"/>
+      <stop offset="1" stop-color="#7D0000"/>
+    </linearGradient>
+  </defs>
+  <circle cx="256" cy="256" r="224" fill="none" stroke="url(#tr-ring)" stroke-width="40"/>
+  <circle cx="256" cy="256" r="205" fill="#141110"/>
+  <circle cx="256" cy="256" r="203" fill="none" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="2"/>
+  <g transform="translate(7 -23)">
+    <g fill="none" stroke="#FDF6E3" stroke-width="40" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M96 238C100 198 136 162 186 162H252"/>
+      <path d="M200 178C193 272 180 340 168 398"/>
+    </g>
+    <g fill="none" stroke="#FFC000" stroke-width="34" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M358 158 306 292"/>
+      <path d="M300 292H404"/>
+      <path d="M356 158V396"/>
+    </g>
+  </g>
+</svg>
