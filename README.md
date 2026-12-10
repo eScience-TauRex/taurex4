@@ -63,6 +63,9 @@ The differentiable backend is an optional extra. It installs JAX and
 $ pip install "taurex[differentiable]"
 ```
 
+`laplace` and `nuts` work on Python 3.10. The `smc` sampler needs Python 3.11
+or newer because `blackjax >= 1.7` does.
+
 For development, clone the repository and install it in editable mode:
 
 ```console

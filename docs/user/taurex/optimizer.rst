@@ -39,7 +39,8 @@ The ``jax`` optimizer first finds the posterior mode with L-BFGS, then uses the
 - ``nuts``: NumPyro's No-U-Turn Sampler started at the mode and whitened by the
   Laplace covariance; exact, equally weighted draws.
 - ``smc``: adaptive tempered sequential Monte Carlo; returns the posterior and
-  the Bayesian evidence.
+  the Bayesian evidence. It requires Python 3.11 or newer and
+  ``blackjax >= 1.7``.
 
 For the full description of the algorithm, the options, and the Python
 interface, see :ref:`differentiable`.

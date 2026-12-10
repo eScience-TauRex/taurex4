@@ -8,7 +8,8 @@ Installation
 
 TauREx 4 requires Python 3.10 or newer. A virtual environment is recommended
 for every installation, whether you install a release or work from the source
-tree.
+tree. The ``smc`` sampler requires Python 3.11 or newer because its
+``blackjax`` dependency does; ``laplace`` and ``nuts`` work on Python 3.10.
 
 Installing from PyPI
 ~~~~~~~~~~~~~~~~~~~~
@@ -22,6 +23,10 @@ The differentiable backend is an optional extra. It installs JAX and
 installed with TauREx::
 
     pip install "taurex[differentiable]"
+
+On Python 3.10 the extra installs JAX but skips ``blackjax``, so the
+``laplace`` and ``nuts`` samplers are available and ``smc`` is not. Use Python
+3.11 or newer for ``smc``.
 
 To check the installation::
 
